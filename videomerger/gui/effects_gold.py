@@ -37,10 +37,11 @@ class EffectsGoldMixin:
         thick_ring_inner = cv2.erode(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring = np.clip(thick_ring.astype(np.float32) - thick_ring_inner.astype(np.float32), 0, 255) / 255.0
         thick_ring = cv2.GaussianBlur(thick_ring, (5, 5), 0)
-        # Erode base to open narrow gaps (e.g., between fingers) so light passes through
-        base_eroded = cv2.erode(base_u8, np.ones((3, 3), np.uint8), iterations=1)
-        inv_mask = 1.0 - base_eroded.astype(np.float32) / 255.0
-        inv_mask = cv2.GaussianBlur(inv_mask, (7, 7), 0)
+        # The outline must START at the person's edge. Eroding the base here
+        # used to push every glow/ring layer a few pixels outward, leaving a
+        # visible gap between the subject and its gold boundary.
+        inv_mask = 1.0 - np.clip(base, 0, 1)
+        inv_mask = cv2.GaussianBlur(inv_mask, (3, 3), 0)
         # Incorporate drawn edges with same styling as regular edge_mask
         if drawn_edges is not None and drawn_edges.max() > 0:
             de = cv2.GaussianBlur(drawn_edges, (5, 5), 0).astype(np.float32)
@@ -90,10 +91,11 @@ class EffectsGoldMixin:
         thick_ring_inner = cv2.erode(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring = np.clip(thick_ring.astype(np.float32) - thick_ring_inner.astype(np.float32), 0, 255) / 255.0
         thick_ring = cv2.GaussianBlur(thick_ring, (7, 7), 0)
-        # Erode base to open narrow gaps (e.g., between fingers) so light passes through
-        base_eroded = cv2.erode(base_u8, np.ones((3, 3), np.uint8), iterations=1)
-        inv_mask = 1.0 - base_eroded.astype(np.float32) / 255.0
-        inv_mask = cv2.GaussianBlur(inv_mask, (7, 7), 0)
+        # The outline must START at the person's edge. Eroding the base here
+        # used to push every glow/ring layer a few pixels outward, leaving a
+        # visible gap between the subject and its gold boundary.
+        inv_mask = 1.0 - np.clip(base, 0, 1)
+        inv_mask = cv2.GaussianBlur(inv_mask, (3, 3), 0)
         # Incorporate drawn edges with same styling as regular edge_mask
         if drawn_edges is not None and drawn_edges.max() > 0:
             de = cv2.GaussianBlur(drawn_edges, (7, 7), 0).astype(np.float32)
@@ -154,8 +156,8 @@ class EffectsGoldMixin:
         outer_glow = np.clip(1.0 - dist_norm, 0, 1)
         outer_glow = cv2.GaussianBlur(outer_glow, (21, 21), 0)
 
-        base_eroded = cv2.erode(base_uint8, np.ones((3, 3), np.uint8), iterations=1)
-        inv_mask = 1.0 - cv2.GaussianBlur(base_eroded.astype(np.float32) / 255.0, (7, 7), 0)
+        # Keep the boundary tight to the silhouette (no erosion gap).
+        inv_mask = 1.0 - cv2.GaussianBlur(np.clip(base, 0, 1), (3, 3), 0)
 
         combined = frame.astype(np.float32)
 
@@ -536,7 +538,10 @@ class EffectsGoldMixin:
     def apply_dreamy_angel_effect(self, frame, item, t):
         if item.get('effect', 'none') != 'gold_outline':
             return frame
-        if not self.effect_global_enabled.get():
+        effect_on = getattr(self, '_effect_global_on', None)
+        if effect_on is None:
+            effect_on = bool(self.effect_global_enabled.get())
+        if not effect_on:
             return frame
 
         opacity = float(item.get('effect_opacity', 0.7))
@@ -570,22 +575,10 @@ class EffectsGoldMixin:
         if h == 0 or w == 0:
             return frame
 
-        # Use person-specific mask when a person is selected,
-        # otherwise fall back to full MediaPipe segmentation mask
-        selected_id = int(item.get('effect_selected_person', -1))
-        if selected_id >= 0 or selected_id == -2:
-            mask = self._get_selected_person_mask(frame, item, t=t)
-        else:
-            mask = self._get_mediapipe_mask(frame)
-            # If MediaPipe unavailable, auto-detect center person and generate mask
-            if mask is None:
-                persons = self._detect_all_persons(frame)
-                if persons:
-                    # Pick the person closest to frame center
-                    cy, cx = h // 2, w // 2
-                    best = min(persons, key=lambda p: (
-                        (p['center'][0] - cy) ** 2 + (p['center'][1] - cx) ** 2))
-                    mask = self._generate_mask_from_bbox(frame, best['bbox'])
+        # Use the edited mask when the user painted one; otherwise the stored
+        # silhouette warped to the current tracked bbox.  This is the single
+        # authoritative source shared by every person-dependent effect.
+        mask = self._get_edited_person_mask(frame, item, t=t)
 
         if mask is None:
             return frame
@@ -599,14 +592,6 @@ class EffectsGoldMixin:
             mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
 
         original_mask = mask.copy()
-        painting = item.get('effect_mask_painting')
-        if painting is not None and item.get('effect_mask_user_edited', False):
-            ph, pw = painting.shape[:2]
-            if ph != h or pw != w:
-                paint_resized = cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
-            else:
-                paint_resized = painting
-            mask = mask * np.clip(paint_resized, 0, 1)
 
         color_name = item.get('effect_color_variation', 'Gold (Default)')
         palette_entry = self.COLOR_PALETTE.get(color_name, ((255, 200, 50), (200, 140, 20)))
@@ -621,21 +606,14 @@ class EffectsGoldMixin:
         elif variation == 'gabriel_rays':
             result = self._create_kaka_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)
         elif variation == 'angel_rays':
-            bbox = None
-            if selected_id >= 0:
-                yolo_persons = self._yolo_track(frame)
-                if yolo_persons:
-                    for p in yolo_persons:
-                        if p['id'] == selected_id:
-                            bbox = p['bbox']
-                            break
+            bbox = self._get_person_bbox_for_item(frame, item, t=t)
             result = self._create_holy_aura_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask, bbox)
         else:
             return frame
 
         # Overlay drawn mask edges on top of result (outside inv_mask, so always visible)
-        drawn = item.get('effect_drawn_mask')
-        if drawn is not None and item.get('effect_mask_user_edited', False):
+        drawn = self._get_drawn_mask_for_frame(item, frame, t=t)
+        if drawn is not None and item.get('effect_mask_user_edited', False) and float(drawn.max()) > 0:
             dh, dw = drawn.shape[:2]
             if dh != h or dw != w:
                 drawn_resized = cv2.resize(drawn, (w, h), interpolation=cv2.INTER_LINEAR)

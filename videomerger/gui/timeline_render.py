@@ -34,6 +34,17 @@ class TimelineRenderMixin:
         if cache_key in self._clip_cache:
             return self._clip_cache[cache_key]
 
+        # Background threads render PIL images only; PhotoImage objects must be
+        # created on the Tk main thread or Python 3.14 can crash the interpreter.
+        pil_strip = self._filmstrip_images.pop(cache_key, None)
+        if pil_strip is not None:
+            try:
+                photo = ImageTk.PhotoImage(pil_strip)
+                self._clip_cache[cache_key] = photo
+                return photo
+            except Exception:
+                pass
+
         # Filmstrip not cached yet — queue for background generation
         self._placeholder_photo(item, item_w, item_h)
         self._pending_filmstrips.append((item, item_w, item_h, cache_key, num_frames))
@@ -66,7 +77,7 @@ class TimelineRenderMixin:
             try:
                 while self._pending_filmstrips:
                     item, item_w, item_h, cache_key, num_frames = self._pending_filmstrips.pop(0)
-                    if cache_key in self._clip_cache:
+                    if cache_key in self._clip_cache or cache_key in self._filmstrip_images:
                         continue
                     try:
                         self._render_filmstrip(item, item_w, item_h, cache_key, num_frames)
@@ -74,12 +85,18 @@ class TimelineRenderMixin:
                         pass
             except Exception as ex:
                 print("COLOR FILTER ERROR:", ex)
-                import traceback; traceback.print_exc()
-                self.root.after(0, self.refresh_timeline)
+                traceback.print_exc()
             finally:
                 self._filmstrip_bg_active = False
+                self._post_ui(self._filmstrips_finished)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _filmstrips_finished(self):
+        """Main-thread follow-up after a filmstrip batch completes."""
+        self.refresh_timeline()
+        if self._pending_filmstrips and not self._filmstrip_bg_active:
+            self._schedule_filmstrip_bg()
 
     def _render_filmstrip(self, item, item_w, item_h, cache_key, num_frames):
         """Render a single filmstrip (runs in background thread)."""
@@ -127,11 +144,10 @@ class TimelineRenderMixin:
                     pass
             clip.close()
 
-        photo = ImageTk.PhotoImage(strip_img)
-        self._clip_cache[cache_key] = photo
+        self._filmstrip_images[cache_key] = strip_img
 
     def _draw_waveform(self, c, item, x_left, x_right, y_top, y_bot, col):
-        path = item.get("path")
+        path = item.get("audio_path") or item.get("path")
         if not path: return
         w_key = f"wave_{path}"
         if w_key not in self.waveforms:
@@ -156,9 +172,10 @@ class TimelineRenderMixin:
         """Extract waveform samples in a background thread."""
         def _worker():
             try:
-                samples = extract_waveform_samples(item.get("path", ""), 200)
+                samples = extract_waveform_samples(
+                    item.get("audio_path") or item.get("path", ""), 200)
                 self.waveforms[w_key] = samples
-                self.root.after(0, self.refresh_timeline)
+                self._post_ui(self.refresh_timeline)
             except Exception:
                 self.waveforms[w_key] = None
         threading.Thread(target=_worker, daemon=True).start()
@@ -316,6 +333,14 @@ class TimelineRenderMixin:
                     c.create_image(x_l, y_cursor, image=fs_photo, anchor="nw")
                 if item['type'] == 'video' and not item.get('muted'):
                     self._draw_waveform(c, item, x_l, x_r, y_bot - 20, y_bot, C["waveform"])
+                elif item.get('audio_path') and not item.get('muted'):
+                    # Attached audio (title cards, images, placeholders) gets
+                    # its own waveform band above the clip info strip.
+                    self._draw_waveform(c, item, x_l, x_r, y_bot - 34, y_bot - 18,
+                                        C["waveform"])
+                    c.create_text(x_l + 4, y_bot - 40, text="♪ audio",
+                                  fill=C["accent3"], font=("Segoe UI", 7, "bold"),
+                                  anchor="w")
 
             if item.get("mute_regions"):
                 for (start, end) in item["mute_regions"]:
@@ -333,7 +358,7 @@ class TimelineRenderMixin:
                 c.create_text((x_l + x_r) // 2, y_cursor + 12, text=h_label,
                               fill="white", font=("Segoe UI Emoji", 10, "bold"), anchor="center")
 
-            if item['type'] == 'video':
+            if item['type'] == 'video' or item.get('audio_path'):
                 self._draw_vol_envelope_on_track(c, item, x_l, x_r, y_cursor, y_bot)
 
             dur_text = f"[{item.get('clip_start', 0.0):.1f}s-{item.get('clip_end', 0.0):.1f}s]" if item['type'] == 'video' else f"{item.get('value',5.0)}s"

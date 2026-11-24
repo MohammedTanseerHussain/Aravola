@@ -15,6 +15,7 @@ from .runtime import (
     _ensure_pygame,
     pygame,
 )
+from ..config import AUDIO_EXTENSIONS, OUTPUT
 
 
 class AudioMixin:
@@ -22,9 +23,24 @@ class AudioMixin:
 
     def add_bgm_track(self):
         _ensure_moviepy()
-        paths = filedialog.askopenfilenames(filetypes=[("Audio", "*.mp3 *.wav *.aac")])
-        if paths: self.save_state()
+        globs = " ".join(f"*{ext}" for ext in sorted(AUDIO_EXTENSIONS))
+        paths = filedialog.askopenfilenames(filetypes=[
+            ("Audio", globs), ("All files", "*.*")])
+        if paths:
+            self.save_state()
+            self._add_audio_paths(paths, save_state=False)
+
+    def _add_audio_paths(self, paths, save_state=True):
+        """Append audio files to the audio lane, starting after the last one."""
+        if not paths:
+            return 0
+        if save_state:
+            self.save_state()
+        added = 0
         for p in paths:
+            path = os.path.abspath(os.path.expanduser(str(p)))
+            if not os.path.exists(path):
+                continue
             # Auto-place: start at the end of the last existing BGM track
             # so new audio continues in flow. User can drag it anywhere after.
             auto_offset = 0.0
@@ -34,14 +50,150 @@ class AudioMixin:
                 last_dur = self._get_bgm_played_dur(last)
                 auto_offset = last_start + last_dur
             self.bgm_tracks.append({
-                'type': 'audio', 'path': p, 'name': os.path.basename(p),
+                'type': 'audio', 'path': path, 'name': os.path.basename(path),
                 'volume': 1.0, 'start_offset': auto_offset,
                 'clip_start': 0.0, 'clip_end': 0.0,
                 'duration': 10.0, 'vol_envelope': [(0.0, 1.0), (1.0, 1.0)],
                 'ease_mode': 'none'
             })
+            added += 1
+        if added:
+            self.selected_audio_idx = len(self.bgm_tracks) - 1
+            self.selected_idx = None
+            self.timeline_dirty = True
+            self.audio_ready = False
+            self._refresh_audio_list()
+            self.refresh_timeline()
+            self.render_inspector()
+            self.refresh_effects_tab()
+        return added
+
+    def _selected_media_item(self):
+        if self.selected_idx is None or self.selected_idx >= len(self.media_queue):
+            return None
+        return self.media_queue[self.selected_idx]
+
+    def extract_audio_from_selected(self):
+        """Decode the selected video clip's audio to a WAV on the audio lane."""
+        _ensure_moviepy()
+        item = self._selected_media_item()
+        if item is None:
+            return messagebox.showwarning(
+                "Extract Audio", "Select a video clip on the timeline first.")
+        if item.get('type') != 'video' or not item.get('path'):
+            return messagebox.showwarning(
+                "Extract Audio",
+                "Audio extraction works on video clips with a media file.")
+        thread = getattr(self, '_audio_extract_thread', None)
+        if thread is not None and thread.is_alive():
+            return messagebox.showinfo(
+                "Extract Audio", "An audio extraction is already running.")
+
+        path = item['path']
+        source_start = max(0.0, float(item.get('clip_start', 0.0)))
+        speed = max(0.1, float(item.get('speed', 1.0) or 1.0))
+        source_dur = max(0.1, self._item_duration(item) * speed)
+        clip_end = float(item.get('clip_end', 0.0) or 0.0)
+        if clip_end > source_start:
+            source_dur = min(source_dur, clip_end - source_start)
+        tl_start = float(item.get('tl_start', 0.0))
+        clip_name = item.get('name') or os.path.basename(path)
+        volume = float(item.get('volume', 1.0) or 1.0)
+
+        out_dir = OUTPUT / "audio"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(path))[0] or "audio"
+        out_path = out_dir / f"{stem}_audio_{int(time.time() * 1000)}.wav"
+
+        self.status_label.config(text="Extracting audio…", fg=C["accent4"])
+
+        def worker():
+            try:
+                from ..media import extract_audio
+                extract_audio(path, str(out_path),
+                              start=source_start, duration=source_dur)
+                self._post_ui(self._on_audio_extracted,
+                              str(out_path), clip_name, tl_start, volume)
+            except Exception as exc:
+                message = str(exc)
+                self._post_ui(self._on_audio_extract_failed, message)
+
+        self._audio_extract_thread = threading.Thread(target=worker, daemon=True)
+        self._audio_extract_thread.start()
+
+    def _on_audio_extracted(self, out_path, clip_name, tl_start, volume=1.0):
+        self.save_state()
+        track = {
+            'type': 'audio', 'path': out_path,
+            'name': f"{clip_name} (audio)",
+            'volume': float(volume),
+            'start_offset': float(tl_start),
+            'clip_start': 0.0, 'clip_end': 0.0, 'duration': 10.0,
+            'vol_envelope': [(0.0, 1.0), (1.0, 1.0)],
+            'ease_mode': 'none',
+        }
+        self.bgm_tracks.append(track)
+        self.selected_audio_idx = len(self.bgm_tracks) - 1
+        self.selected_idx = None
+        self.timeline_dirty = True
+        self.audio_ready = False
         self._refresh_audio_list()
         self.refresh_timeline()
+        self.render_inspector()
+        self.refresh_effects_tab()
+        self.status_label.config(
+            text=f"Audio extracted: {os.path.basename(out_path)}", fg=C["accent3"])
+
+    def _on_audio_extract_failed(self, message):
+        self.status_label.config(text="Audio extraction failed", fg=C["danger"])
+        messagebox.showerror("Extract Audio", message)
+
+    def attach_audio_to_selected(self):
+        """Attach an audio file to a title card, image or placeholder clip."""
+        item = self._selected_media_item()
+        if item is None:
+            return messagebox.showwarning(
+                "Attach Audio", "Select a title card, image or placeholder first.")
+        if item.get('type') == 'video':
+            return messagebox.showinfo(
+                "Attach Audio",
+                "Video clips already carry their own audio.\n\n"
+                "Use 'Extract Audio from Selected Video' to place that audio "
+                "on the audio lane.")
+        globs = " ".join(f"*{ext}" for ext in sorted(AUDIO_EXTENSIONS))
+        path = filedialog.askopenfilename(filetypes=[
+            ("Audio", globs), ("All files", "*.*")])
+        if not path:
+            return
+        self.save_state()
+        item['audio_path'] = path
+        item['audio_offset'] = 0.0
+        item['muted'] = False
+        self.timeline_dirty = True
+        self._preview_base_cache.clear()
+        self.refresh_timeline()
+        self.render_inspector()
+        self._debounced_preview(delay=30, interactive=True)
+        self.status_label.config(
+            text=f"Attached audio: {os.path.basename(path)}", fg=C["accent3"])
+
+    def detach_audio_from_selected(self):
+        item = self._selected_media_item()
+        if item is None or not item.get('audio_path'):
+            return messagebox.showwarning(
+                "Detach Audio", "The selected clip has no attached audio.")
+        self.save_state()
+        old_path = item.get('audio_path')
+        item['audio_path'] = ''
+        item['audio_offset'] = 0.0
+        if old_path:
+            self.waveforms.pop(f"wave_{old_path}", None)
+        self.timeline_dirty = True
+        self._preview_base_cache.clear()
+        self.refresh_timeline()
+        self.render_inspector()
+        self._debounced_preview(delay=30, interactive=True)
+        self.status_label.config(text="Attached audio removed.", fg=C["accent3"])
 
     def remove_bgm(self, idx):
         self.save_state()
@@ -385,7 +537,8 @@ class AudioMixin:
             row = tk.Frame(self.audio_list_frame, bg=C["raised"], relief="flat")
             row.pack(fill=tk.X, padx=10, pady=3)
 
-            tk.Label(row, text=f"♪ {os.path.basename(bgm['path'])[:20]}", bg=C["raised"], fg=C["accent3"], font=("Arial", 9, "bold"), anchor="w").pack(fill=tk.X, padx=6, pady=(4, 0))
+            display_name = bgm.get('name') or os.path.basename(bgm['path'])
+            tk.Label(row, text=f"♪ {display_name[:24]}", bg=C["raised"], fg=C["accent3"], font=("Arial", 9, "bold"), anchor="w").pack(fill=tk.X, padx=6, pady=(4, 0))
 
             ctrl = tk.Frame(row, bg=C["raised"])
             ctrl.pack(fill=tk.X, padx=4, pady=4)

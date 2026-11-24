@@ -5,6 +5,8 @@ Split mechanically from the legacy desktop application.  See
 """
 from __future__ import annotations
 
+import queue
+
 from .runtime import *  # noqa: F401,F403
 from .runtime import (
     HAS_PYGAME,
@@ -54,6 +56,15 @@ class CoreMixin:
         self._yolo_model = None
         self._pending_filmstrips = []
         self._filmstrip_bg_active = False
+        self._filmstrip_images = {}   # PIL images waiting for main-thread PhotoImage conversion
+
+        # Tkinter is single-threaded. Worker threads MUST NOT call Tk
+        # (root.after, variable .get(), widget.config, ImageTk.PhotoImage,
+        # ...): on Python 3.14 that corrupts the interpreter thread state and
+        # crashes with "PyEval_RestoreThread ... GIL is released". Instead they
+        # queue callables here and the Tk main thread drains the queue.
+        self._ui_queue = queue.Queue()
+        self._ui_pump_job = None
 
         # --- FILTER STATE ---
         self._filter_global_enabled = tk.BooleanVar(value=False)
@@ -88,8 +99,11 @@ class CoreMixin:
         self._debounce_job = None
         self._final_preview_job = None
         self._interactive_mode = False
-        self._preview_base_cache = {}   # {(item_key, local_t): np.ndarray}
+        self._preview_base_cache = {}   # {preview_cache_key: PIL.Image}
         self._preview_cache_max = 6
+        self._tracking_epoch = 0
+        self._person_mask_cache = {}
+        self._yolo_track_cache = {}
         self._3d_text_texture_cache = {}   # {(text,color,depth,style,t_key): PIL.Image RGBA}
         self._last_preview_key = None
         self._playback_preview_interval = 0.066  # ~15fps for playback
@@ -114,14 +128,59 @@ class CoreMixin:
 
         self._build_ui()
         self.refresh_timeline()
+        self._sync_ui_settings_cache()
 
-        # Preload heavy dependencies in background — UI stays responsive
+        # Start the main-thread dispatcher for worker-thread callbacks.
+        self._pump_ui_queue()
+
+        # Preload heavy MoviePy imports in background — UI stays responsive.
+        # Pygame/SDL is intentionally left to toggle_play() on the main thread.
         threading.Thread(target=self._preload_heavy_deps, daemon=True).start()
+
+    def _post_ui(self, callback, *args, **kwargs):
+        """Run *callback* on the Tk main thread (safe from any worker thread)."""
+        self._ui_queue.put((callback, args, kwargs))
+
+    def _sync_ui_settings_cache(self):
+        """Copy frequently used Tk settings into plain attributes.
+
+        MoviePy frame callbacks run on export worker threads; they must read
+        these snapshots instead of Tk variables. Called on every main-thread
+        preview render and before an export starts.
+        """
+        self._fmt_is_mobile = (self.format_var.get() == "mobile")
+        self._auto_rotate_on = bool(self.auto_rotate_var.get())
+        self._smart_fill_on = bool(self.smart_fill_var.get())
+        self._effect_global_on = bool(self.effect_global_enabled.get())
+
+    def _pump_ui_queue(self):
+        """Drain a *bounded* number of queued callbacks per tick.
+
+        Playback posts ~15 callbacks/second; draining the queue until it is
+        empty starved Tk's own ``after`` timers, which is why Stop didn't
+        respond until the clip reached the end. Yielding back to the event
+        loop every few callbacks keeps the UI responsive.
+        """
+        self._ui_pump_job = None
+        processed = 0
+        try:
+            while processed < 4:
+                callback, args, kwargs = self._ui_queue.get_nowait()
+                processed += 1
+                try:
+                    callback(*args, **kwargs)
+                except Exception:
+                    traceback.print_exc()
+        except queue.Empty:
+            pass
+        try:
+            self._ui_pump_job = self.root.after(10, self._pump_ui_queue)
+        except Exception:  # root destroyed / app shutting down
+            self._ui_pump_job = None
 
     def _preload_heavy_deps(self):
         _ensure_moviepy()
-        _ensure_pygame()
-        self.root.after(0, self.refresh_timeline)
+        self._post_ui(self.refresh_timeline)
 
     def _clip_cache_put(self, key, clip):
         if key in self._clip_cache:
@@ -188,6 +247,8 @@ class CoreMixin:
         self.selected_idx = None
         self.selected_audio_idx = None
         self.timeline_dirty = True
+        self._preview_base_cache.clear()
+        self._invalidate_person_tracking()
         self.update_global_preview()
         self.render_inspector()
         self.refresh_effects_tab()
@@ -212,6 +273,8 @@ class CoreMixin:
         self.selected_idx = None
         self.selected_audio_idx = None
         self.timeline_dirty = True
+        self._preview_base_cache.clear()
+        self._invalidate_person_tracking()
         self.update_global_preview()
         self.render_inspector()
         self.refresh_effects_tab()
@@ -235,7 +298,11 @@ class CoreMixin:
         for item in self.media_queue:
             end_times.append(item.get("tl_start", 0.0) + self._item_duration(item))
         for bgm in self.bgm_tracks:
-            end_times.append(bgm.get("start_offset", 0.0) + bgm.get("duration", 10.0))
+            try:
+                played = self._get_bgm_played_dur(bgm)
+            except Exception:
+                played = float(bgm.get("duration", 10.0))
+            end_times.append(bgm.get("start_offset", 0.0) + played)
         return max(end_times)
 
     def _item_duration(self, item):

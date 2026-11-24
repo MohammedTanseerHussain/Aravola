@@ -20,7 +20,230 @@ from .runtime import (
 class MasksMixin:
     """Person mask extraction, refinement and keyframe handling."""
 
+    # ── Tracking cache helpers ────────────────────────────────────────────
+    def _invalidate_person_tracking(self):
+        """Drop every cached person mask / detector result.
+
+        Called whenever the selection, correction or painted mask changes so
+        stale silhouettes from the previous state can never leak into the
+        next rendered frame."""
+        self._tracking_epoch = int(getattr(self, '_tracking_epoch', 0)) + 1
+        self._person_mask_cache = {}
+        self._yolo_track_cache = {}
+
+    def _yolo_cache_key(self, frame, item=None, t=None):
+        h, w = frame.shape[:2]
+        t_now = self.playhead_t.get() if t is None else float(t)
+        return (id(item), w, h, int(round(t_now * 30)),
+                int(getattr(self, '_tracking_epoch', 0)))
+
+    def _warp_person_mask_to_bbox(self, mask, src_bbox, dst_bbox, out_w, out_h):
+        """Move the mask content anchored to *src_bbox* onto *dst_bbox*.
+
+        The store-time silhouette is kept once and simply stretched/translated
+        with the tracked bbox, instead of regenerating a bbox/GrabCut mask on
+        every frame.  That is both far faster and far more stable: the same
+        clean silhouette follows the subject frame after frame.
+        """
+        if mask is None or src_bbox is None or dst_bbox is None:
+            return None
+        mh, mw = mask.shape[:2]
+        try:
+            sx, sy, sw, sh = [float(v) for v in src_bbox]
+            dx, dy, dw, dh = [float(v) for v in dst_bbox]
+        except (TypeError, ValueError):
+            return None
+        if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
+            return None
+        out_w, out_h = int(round(out_w)), int(round(out_h))
+        if out_w < 1 or out_h < 1:
+            return None
+        # Clip the source rectangle to the mask and remember which relative
+        # part of the source bbox survived, so a bbox hanging off the frame
+        # edge still maps to the correct destination portion.
+        x0 = max(0, int(round(sx)))
+        y0 = max(0, int(round(sy)))
+        x1 = min(mw, int(round(sx + sw)))
+        y1 = min(mh, int(round(sy + sh)))
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            return None
+        crop = mask[y0:y1, x0:x1]
+        rel_x0 = (x0 - sx) / sw
+        rel_x1 = (x1 - sx) / sw
+        rel_y0 = (y0 - sy) / sh
+        rel_y1 = (y1 - sy) / sh
+        tgt_w = max(1, int(round(dw * (rel_x1 - rel_x0))))
+        tgt_h = max(1, int(round(dh * (rel_y1 - rel_y0))))
+        resized = cv2.resize(crop, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR)
+        out = np.zeros((out_h, out_w), dtype=np.float32)
+        px = int(round(dx + rel_x0 * dw))
+        py = int(round(dy + rel_y0 * dh))
+        ox0, oy0 = max(0, px), max(0, py)
+        ox1, oy1 = min(out_w, px + tgt_w), min(out_h, py + tgt_h)
+        if ox1 <= ox0 or oy1 <= oy0:
+            return None
+        out[oy0:oy1, ox0:ox1] = resized[(oy0 - py):(oy1 - py), (ox0 - px):(ox1 - px)]
+        return out
+
+    def _mask_from_tracked_bbox(self, item, frame, bbox):
+        """Return the stored silhouette warped onto *bbox* (or a fresh
+        GrabCut mask when no silhouette has been stored yet)."""
+        h, w = frame.shape[:2]
+        template = item.get('effect_person_mask_template')
+        template_bbox = item.get('effect_person_mask_template_bbox')
+        if (template is not None and template_bbox is not None
+                and template.size and float(template.max()) > 0):
+            warped = self._warp_person_mask_to_bbox(template, template_bbox, bbox, w, h)
+            if warped is not None and float(warped.max()) > 0:
+                # Keep the canonical silhouette untouched: always warp from
+                # the clean selection-time mask so repeated frames don't
+                # compound resampling blur/drift.
+                return warped
+        return self._make_person_bbox_mask(frame, bbox)
+
+    def _set_person_mask_template(self, item, mask, bbox, ref_wh=None):
+        """Store the selection-time silhouette plus the bbox it belongs to."""
+        if mask is None or bbox is None:
+            return
+        mask = np.clip(np.asarray(mask, dtype=np.float32), 0.0, 1.0)
+        item['effect_person_mask_template'] = mask
+        item['effect_person_mask_template_bbox'] = tuple(float(v) for v in bbox)
+        item['effect_person_mask_template_ref_wh'] = (
+            tuple(ref_wh) if ref_wh else (mask.shape[1], mask.shape[0])
+        )
+
+    def _rebase_person_mask_edits(self, item, new_bbox, reset=False):
+        """Re-anchor painted strokes to a new tracked bbox.
+
+        *reset* throws the edits away (used when a different object is
+        selected); otherwise the existing strokes are warped from their old
+        anchor to the new one so they keep following the subject."""
+        if new_bbox is None:
+            return
+        if reset:
+            item['effect_mask_painting'] = None
+            item['effect_drawn_mask'] = None
+            item['effect_mask_user_edited'] = False
+            item['effect_mask_paint_ref_bbox'] = None
+            self._invalidate_person_tracking()
+            return
+        old_bbox = item.get('effect_mask_paint_ref_bbox')
+        painting = item.get('effect_mask_painting')
+        drawn = item.get('effect_drawn_mask')
+        if painting is not None and old_bbox is not None:
+            ph, pw = painting.shape[:2]
+            warped = self._warp_person_mask_to_bbox(painting, old_bbox, new_bbox, pw, ph)
+            if warped is not None:
+                item['effect_mask_painting'] = warped
+        if drawn is not None and old_bbox is not None:
+            dh_, dw_ = drawn.shape[:2]
+            warped = self._warp_person_mask_to_bbox(drawn, old_bbox, new_bbox, dw_, dh_)
+            if warped is not None:
+                item['effect_drawn_mask'] = warped
+        item['effect_mask_paint_ref_bbox'] = tuple(float(v) for v in new_bbox)
+        self._invalidate_person_tracking()
+
+    def _get_person_bbox_for_item(self, frame, item, t=None):
+        """Current bbox of the tracked subject, honouring seeks."""
+        h, w = frame.shape[:2]
+        t_now = self.playhead_t.get() if t is None else float(t)
+        frame_idx = int(round(t_now * 30))
+        keyframes = item.get('effect_tracking_keyframes', {})
+        exact = keyframes.get(str(frame_idx))
+        if exact is not None and exact.get('bbox'):
+            bbox = exact['bbox']
+            rw, rh = exact.get('ref_w'), exact.get('ref_h')
+            if rw and rh and (rw != w or rh != h):
+                sx, sy = w / rw, h / rh
+                bbox = (bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy)
+            return tuple(int(round(v)) for v in bbox)
+        _, bbox = self._get_tracked_center_for_frame(
+            item, frame_idx, cur_w=w, cur_h=h)
+        if bbox is not None:
+            return tuple(int(round(v)) for v in bbox)
+        persons = self._yolo_track(
+            frame, cache_key=self._yolo_cache_key(frame, item, t_now))
+        if persons:
+            selected_id = int(item.get('effect_selected_person', -1))
+            match = next((p for p in persons if p.get('id') == selected_id), None)
+            if match is None:
+                cy_mid, cx_mid = h // 2, w // 2
+                match = min(persons, key=lambda p: (
+                    (p['center'][0] - cy_mid) ** 2 + (p['center'][1] - cx_mid) ** 2))
+            return tuple(int(v) for v in match['bbox'])
+        return None
+
+    def _get_paint_mask_for_frame(self, item, frame, t=None):
+        """Painted mask warped from its edit-time anchor to the current bbox."""
+        painting = item.get('effect_mask_painting')
+        if painting is None:
+            return None
+        h, w = frame.shape[:2]
+        ref_bbox = item.get('effect_mask_paint_ref_bbox')
+        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
+        if ref_bbox is None or cur_bbox is None:
+            if painting.shape[:2] == (h, w):
+                return painting
+            return cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
+        if tuple(int(v) for v in ref_bbox) == tuple(int(v) for v in cur_bbox) \
+                and painting.shape[:2] == (h, w):
+            return painting
+        warped = self._warp_person_mask_to_bbox(painting, ref_bbox, cur_bbox, w, h)
+        if warped is not None:
+            return warped
+        if painting.shape[:2] == (h, w):
+            return painting
+        return cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def _get_drawn_mask_for_frame(self, item, frame, t=None):
+        drawn = item.get('effect_drawn_mask')
+        if drawn is None:
+            return None
+        h, w = frame.shape[:2]
+        ref_bbox = item.get('effect_mask_paint_ref_bbox')
+        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
+        if ref_bbox is not None and cur_bbox is not None \
+                and tuple(int(v) for v in ref_bbox) != tuple(int(v) for v in cur_bbox):
+            warped = self._warp_person_mask_to_bbox(drawn, ref_bbox, cur_bbox, w, h)
+            if warped is not None:
+                return warped
+        if drawn.shape[:2] == (h, w):
+            return drawn
+        return cv2.resize(drawn, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def _get_edited_person_mask(self, frame, item, t=None):
+        """Authoritative mask for every person-dependent effect.
+
+        Once the user paints, their strokes ARE the mask (multiplying them
+        with a slightly-off tracked mask is what made erased areas refuse to
+        disappear).  Before that, the stored silhouette is warped to the
+        current tracked bbox."""
+        if item.get('effect_mask_user_edited', False):
+            painted = self._get_paint_mask_for_frame(item, frame, t=t)
+            if painted is not None and float(painted.max()) > 0:
+                return painted
+        return self._get_selected_person_mask(frame, item, t=t)
+
     def _get_selected_person_mask(self, frame, item, t=None):
+        """Cached entry point for :meth:`_compute_selected_person_mask`."""
+        h, w = frame.shape[:2]
+        t_now = self.playhead_t.get() if t is None else float(t)
+        cache = getattr(self, '_person_mask_cache', None)
+        if cache is None:
+            cache = self._person_mask_cache = {}
+        key = (id(item), w, h, int(round(t_now * 30)),
+               int(item.get('effect_selected_person', -1)),
+               int(getattr(self, '_tracking_epoch', 0)))
+        if key in cache:
+            return cache[key]
+        mask = self._compute_selected_person_mask(frame, item, t=t_now)
+        if mask is not None:
+            if len(cache) >= 8:
+                cache.clear()
+            cache[key] = mask
+        return mask
+
+    def _compute_selected_person_mask(self, frame, item, t=None):
         """Get a mask for the selected person across ALL frames.
         Strategy: position-first tracking with appearance tie-breaking.
         Position is the strongest signal — the person can't teleport."""
@@ -42,7 +265,7 @@ class MasksMixin:
                 m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
             return self._trim_mask_overlap(m, center, bbox)
 
-        predicted_center, predicted_bbox = self._predict_person_position(item, cur_w=w, cur_h=h)
+        predicted_center, predicted_bbox = self._predict_person_position(item, cur_w=w, cur_h=h, t=t)
         template = item.get('effect_person_template', None)
         has_previous_tracking = len(item.get('effect_tracking_keyframes', {})) > 0
 
@@ -62,7 +285,7 @@ class MasksMixin:
                 ex_bbox = (ex_bbox[0] * sx, ex_bbox[1] * sy, ex_bbox[2] * sx, ex_bbox[3] * sy)
             item['effect_track_miss_streak'] = 0
             item['effect_last_match_frame_idx'] = frame_idx_now
-            return self._make_person_bbox_mask(frame, ex_bbox)
+            return self._mask_from_tracked_bbox(item, frame, ex_bbox)
 
         # ── STAGE 1: LOCAL correlation tracking (primary) ────────────────
         # See the note in _get_motion_track_position -- searching only a
@@ -108,15 +331,20 @@ class MasksMixin:
                 cy_hit, cx_hit = by + bh / 2.0, bx + bw / 2.0
                 item['effect_track_miss_streak'] = 0
                 self._update_tracking_keyframe(item, frame, (cy_hit, cx_hit), (bx, by, bw, bh), match_score=local_hit['score'], t=t)
-                return self._make_person_bbox_mask(frame, (bx, by, bw, bh))
+                return self._mask_from_tracked_bbox(item, frame, (bx, by, bw, bh))
             else:
                 item['effect_track_miss_streak'] = min(miss_streak + 1, 6)
         # ── STAGE 2: detector + appearance reacquisition (fallback) ──────
 
-        yolo_persons = self._yolo_track(frame)
+        yolo_persons = self._yolo_track(
+            frame, cache_key=self._yolo_cache_key(frame, item, t))
         if not yolo_persons:
+            if predicted_bbox is not None:
+                warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
+                if warped is not None and float(warped.max()) > 0:
+                    return warped
             stored = item.get('effect_person_mask_template')
-            if stored is not None and stored.max() > 0:
+            if stored is not None and stored.size and stored.max() > 0:
                 if stored.shape[:2] != (h, w):
                     stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
                 return stored
@@ -133,8 +361,12 @@ class MasksMixin:
             verify_score = self._verify_local_context(item, frame, (mcx, mcy))
             if verify_score is not None and verify_score < 0.25:
                 print(f"[MASK-TRACK] REJECTED candidate: context_score={verify_score:.3f} < 0.25 -- likely wrong person, keeping last known mask")
+                if predicted_bbox is not None:
+                    warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
+                    if warped is not None and float(warped.max()) > 0:
+                        return warped
                 stored = item.get('effect_person_mask_template')
-                if stored is not None and stored.max() > 0:
+                if stored is not None and stored.size and stored.max() > 0:
                     if stored.shape[:2] != (h, w):
                         stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
                     return stored
@@ -142,8 +374,14 @@ class MasksMixin:
             self._update_tracking_keyframe(item, frame, matched_person['center'], matched_person['bbox'], match_score=match_score, t=t)
             item['effect_track_miss_streak'] = 0
             if matched_person.get('raw_mask') is not None:
-                return _ready_mask(matched_person['raw_mask'], matched_person['center'], matched_person['bbox'])
-            return self._make_person_bbox_mask(frame, matched_person['bbox'])
+                ready = _ready_mask(matched_person['raw_mask'], matched_person['center'], matched_person['bbox'])
+                # Keep the clean YOLO instance silhouette as the new
+                # store-time template: from here on it is warped to the
+                # tracked bbox instead of regenerated every frame.
+                self._set_person_mask_template(
+                    item, ready, matched_person['bbox'], ref_wh=(w, h))
+                return ready
+            return self._mask_from_tracked_bbox(item, frame, matched_person['bbox'])
 
         # Compute distance from each candidate to predicted position
         scored = []
@@ -192,8 +430,12 @@ class MasksMixin:
                 return _reidentify_and_return(top_candidates[best_match][0], best_score)
 
         # Low confidence — keep using stored template mask instead of switching
+        if predicted_bbox is not None:
+            warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
+            if warped is not None and float(warped.max()) > 0:
+                return warped
         stored = item.get('effect_person_mask_template')
-        if stored is not None and stored.max() > 0:
+        if stored is not None and stored.size and stored.max() > 0:
             if stored.shape[:2] != (h, w):
                 stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
             return stored
@@ -415,26 +657,22 @@ class MasksMixin:
             print(f"GrabCut refinement failed: {e}")
         return None
 
-    def _predict_person_position(self, item, cur_w=None, cur_h=None):
-        """Chain-reaction position: returns the MOST RECENTLY CONFIRMED
-        position, rescaled to the current frame's resolution if needed.
-        Each frame's real, matched position becomes the search anchor for
-        the next frame -- deliberately NOT velocity-extrapolated. An
-        extrapolation guess is a second thing that can be wrong on top of
-        the matcher itself, and with the tight local search window used
-        elsewhere, the last real position is already a better anchor than
-        a guess about where the object "should" be next.
-        Returns (predicted_center, predicted_bbox) or (None, None).
+    def _predict_person_position(self, item, cur_w=None, cur_h=None, t=None):
+        """Chain-reaction position: returns the tracked position, rescaled to
+        the current frame's resolution if needed.
 
-        `cur_w`/`cur_h`: dimensions of the frame this will be used
-        against. Preview renders at a fixed small canvas (e.g. 960x540)
-        while export renders at the actual output resolution (e.g.
-        1920x1080) -- a position captured during one and used unscaled
-        against the other would be off by exactly that ratio. The latest
-        keyframe remembers the (ref_w, ref_h) of the frame it was
-        captured at, so it gets rescaled into `cur_w`/`cur_h` space here.
-        If `cur_w`/`cur_h` aren't given, the position is returned as
-        originally stored (unscaled)."""
+        When *t* is supplied the position is interpolated from the keyframe
+        chain at that exact time, so seeking backwards to an earlier frame
+        yields that frame's real track instead of the newest keyframe (which
+        previously made gold outlines and arrows jump forward whenever the
+        playhead moved left).  Without *t* the most recently confirmed
+        position is returned, which is what the incremental tracker wants.
+        Returns (predicted_center, predicted_bbox) or (None, None)."""
+        if t is not None:
+            frame_idx = int(round(float(t) * 30))
+            center, bbox = self._get_tracked_center_for_frame(
+                item, frame_idx, cur_w=cur_w, cur_h=cur_h)
+            return center, bbox
         keyframes = item.get('effect_tracking_keyframes', {})
         if not keyframes:
             return None, None
@@ -487,7 +725,7 @@ class MasksMixin:
         # instead of self-correcting.
         num_keyframes = len(keyframes)
         h, w = frame.shape[:2]
-        predicted_center, _ = self._predict_person_position(item, cur_w=w, cur_h=h)
+        predicted_center, _ = self._predict_person_position(item, cur_w=w, cur_h=h, t=t)
         max_dim = max(h, w)
         bw, bh = bbox[2], bbox[3]
         ref_diag = (bw ** 2 + bh ** 2) ** 0.5 if (bw and bh) else max_dim * 0.04
@@ -653,37 +891,80 @@ class MasksMixin:
                 item['effect_person_template'] = new_app
             item['effect_track_template_patch'], item['effect_track_template_inner_offset'] = self._extract_track_template_patch(frame, chosen['bbox'])
             item['effect_track_template_ref_wh'] = (fw, fh)
+            mask = chosen.get('raw_mask')
+            if mask is None:
+                mask = self._generate_mask_from_bbox(frame, chosen['bbox'])
+            if mask is not None:
+                self._set_person_mask_template(item, mask, chosen['bbox'], ref_wh=(fw, fh))
+        # A different object was picked from the person buttons: discard the
+        # previous subject's painted strokes instead of stretching them.
+        self._rebase_person_mask_edits(item, chosen['bbox'], reset=True)
 
-    def _get_tracked_center_for_frame(self, item, frame_idx):
+    def _get_tracked_center_for_frame(self, item, frame_idx, cur_w=None, cur_h=None):
+        """Interpolate the tracking chain at *frame_idx*.
+
+        Every keyframe remembers the resolution it was captured at; each is
+        rescaled into ``cur_w`` x ``cur_h`` before interpolation, so a chain
+        captured in the preview canvas still lands correctly on an
+        export-resolution frame.  Works for seeks in either direction."""
         keyframes = item.get('effect_tracking_keyframes', {})
-        key = str(frame_idx)
-        if key in keyframes:
-            return keyframes[key]['center'], keyframes[key]['bbox']
-        sorted_keys = sorted(keyframes.keys(), key=lambda k: int(k))
-        if not sorted_keys:
+        if not keyframes:
             return None, None
+        if not (cur_w and cur_h):
+            newest = keyframes[sorted(keyframes.keys(), key=lambda k: int(k))[-1]]
+            cur_w, cur_h = newest.get('ref_w'), newest.get('ref_h')
+
+        def _centre_and_size(kf):
+            center = kf.get('center')
+            bbox = kf.get('bbox')
+            if not center or not bbox:
+                return None, None
+            cy, cx = float(center[0]), float(center[1])
+            bw, bh = float(bbox[2]), float(bbox[3])
+            rw, rh = kf.get('ref_w'), kf.get('ref_h')
+            if rw and rh and cur_w and cur_h and (rw != cur_w or rh != cur_h):
+                cx *= cur_w / rw
+                cy *= cur_h / rh
+                bw *= cur_w / rw
+                bh *= cur_h / rh
+            return (cy, cx), (bw, bh)
+
+        def _box_from_center(center, size):
+            cy, cx = center
+            bw, bh = size
+            bx = int(round(cx - bw / 2.0))
+            by = int(round(cy - bh / 2.0))
+            return (bx, by, max(1, int(round(bw))), max(1, int(round(bh))))
+
+        exact = keyframes.get(str(frame_idx))
+        if exact is not None:
+            center, size = _centre_and_size(exact)
+            if center is not None:
+                return ((int(round(center[0])), int(round(center[1]))),
+                        _box_from_center(center, size))
+
+        sorted_keys = sorted(keyframes.keys(), key=lambda k: int(k))
         before = [k for k in sorted_keys if int(k) <= frame_idx]
         after = [k for k in sorted_keys if int(k) > frame_idx]
         if before and after:
             k0, k1 = before[-1], after[0]
             t0, t1 = int(k0), int(k1)
             alpha = (frame_idx - t0) / max(1, t1 - t0)
-            c0 = keyframes[k0]['center']
-            c1 = keyframes[k1]['center']
-            cy = int(c0[0] + alpha * (c1[0] - c0[0]))
-            cx = int(c0[1] + alpha * (c1[1] - c0[1]))
-            b0 = keyframes[k0]['bbox']
-            bw = int(b0[2] + alpha * (keyframes[k1]['bbox'][2] - b0[2]))
-            bh = int(b0[3] + alpha * (keyframes[k1]['bbox'][3] - b0[3]))
-            bx = int(cx - bw // 2)
-            by = int(cy - bh // 2)
-            return (cy, cx), (bx, by, bw, bh)
-        elif before:
-            k0 = before[-1]
-            return keyframes[k0]['center'], keyframes[k0]['bbox']
-        else:
-            k0 = after[0]
-            return keyframes[k0]['center'], keyframes[k0]['bbox']
+            c0, s0 = _centre_and_size(keyframes[k0])
+            c1, s1 = _centre_and_size(keyframes[k1])
+            if c0 is not None and c1 is not None:
+                center = (c0[0] + alpha * (c1[0] - c0[0]),
+                          c0[1] + alpha * (c1[1] - c0[1]))
+                size = (s0[0] + alpha * (s1[0] - s0[0]),
+                        s0[1] + alpha * (s1[1] - s0[1]))
+                return ((int(round(center[0])), int(round(center[1]))),
+                        _box_from_center(center, size))
+        k0 = before[-1] if before else after[0]
+        center, size = _centre_and_size(keyframes[k0])
+        if center is None:
+            return None, None
+        return ((int(round(center[0])), int(round(center[1]))),
+                _box_from_center(center, size))
 
     def _detect_subject_center(self, frame):
         h, w = frame.shape[:2]

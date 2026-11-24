@@ -28,7 +28,9 @@ class TransitionsMixin:
         if td <= 0:
             return img
 
-        is_mobile = (self.format_var.get() == "mobile")
+        is_mobile = getattr(self, '_fmt_is_mobile', None)
+        if is_mobile is None:
+            is_mobile = (self.format_var.get() == "mobile")
 
         for idx in range(len(self.media_queue) - 1):
             item_a = self.media_queue[idx]

@@ -54,6 +54,11 @@ class TrackingImplMixin:
         item['effect_last_match_frame_idx'] = frame_idx0
         item['effect_track_template_patch'], item['effect_track_template_inner_offset'] = self._extract_track_template_patch(frame, bbox)
         item['effect_track_template_ref_wh'] = (frame.shape[1], frame.shape[0])
+        # A correction relocates the subject on this frame: rebase any
+        # painted strokes from their previous anchor to the corrected bbox so
+        # they keep following the person instead of snapping back.
+        if is_correction:
+            self._rebase_person_mask_edits(item, bbox, reset=False)
         return frame_idx0
 
     def _extract_track_template_patch(self, frame, bbox, pad_frac=0.6):

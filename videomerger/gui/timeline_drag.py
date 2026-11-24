@@ -120,9 +120,14 @@ class TimelineDragMixin:
             clip_dur = self._get_clip_display_dur(ctype, cidx)
             self._trim_marker_A[key] = 0.0
             self._trim_marker_B[key] = clip_dur
+            if ctype == "video":
+                # Jump the playhead into the selected clip so effect/filter
+                # changes are visible immediately instead of on the old clip.
+                self._ensure_playhead_on_selected()
             self.render_inspector()
             self.refresh_effects_tab()
             self.refresh_timeline()
+            self.update_global_preview()
             return
 
         self.render_inspector()
@@ -254,8 +259,9 @@ class TimelineDragMixin:
                     bgm["clip_end"] = max(cur_cs + SAFE, min(new_ce, file_dur - SAFE))
             self.timeline_dirty = True
             self._throttled_refresh_timeline()
+            if ctype == "video":
+                self._debounced_preview(delay=60, interactive=True)
             return
-
         # Handle trim-handle dragging
         if getattr(self, "_trim_drag", None):
             # Drag a free-floating region marker (A or B) within the clip
@@ -355,6 +361,8 @@ class TimelineDragMixin:
                     self.selected_idx = new_idx
                     self.timeline_dirty = True
                     self._throttled_refresh_timeline()
+                    self._ensure_playhead_on_selected()
+                    self._debounced_preview(delay=50, interactive=True)
             else:
                 delta_t = (x - self._drag_start_x) / self.PPS
                 new_start = max(0.0, self._drag_orig_start + delta_t)
@@ -417,6 +425,7 @@ class TimelineDragMixin:
                 self.root.after_cancel(self._timeline_refresh_pending)
                 self._timeline_refresh_pending = None
             self.refresh_timeline()
+            self._debounced_preview(delay=30, interactive=True)
 
     def _set_playhead(self, t, preview=True):
         self.playhead_t.set(t)

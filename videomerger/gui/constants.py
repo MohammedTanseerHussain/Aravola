@@ -136,8 +136,10 @@ class GuiConstants:
         'top right':    (0.80, 0.05),
         'top center':   (0.50, 0.0),
         'behind':       (0.50, 0.30),
-        'side left':    (0.05, 0.45),
-        'side right':   (0.95, 0.45),
+        # Keep side light sources just inside the frame edges: the old 0.05 /
+        # 0.95 values put the visible sun dot right in the extreme corner.
+        'side left':    (0.18, 0.38),
+        'side right':   (0.82, 0.38),
     }
 
     _3D_TEXT_COLORS = {

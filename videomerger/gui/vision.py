@@ -71,7 +71,27 @@ class VisionMixin:
             print(f"WARNING: YOLOv8 initialization failed: {e}")
             self._yolo_model = None
 
-    def _yolo_track(self, frame):
+    def _yolo_track(self, frame, cache_key=None):
+        """Cached wrapper around :meth:`_run_yolo_track`.
+
+        A single preview frame can be inspected by several effects (gold,
+        thug-life, motion track, mask editing).  Running YOLO once per effect
+        made interactive editing crawl; when ``cache_key`` is supplied the
+        detections are shared for that exact frame."""
+        if cache_key is None:
+            return self._run_yolo_track(frame)
+        cache = getattr(self, '_yolo_track_cache', None)
+        if cache is None:
+            cache = self._yolo_track_cache = {}
+        if cache_key in cache:
+            return cache[cache_key]
+        detections = self._run_yolo_track(frame)
+        if len(cache) >= 96:
+            cache.clear()
+        cache[cache_key] = detections
+        return detections
+
+    def _run_yolo_track(self, frame):
         """Run YOLOv8-seg tracking on a frame (video) or detection (image).
         Returns list of dicts for ALL detected objects (not just persons).
         [{'id': track_id, 'class_id': int, 'class_name': str, 'conf': float,
@@ -384,24 +404,70 @@ class VisionMixin:
         if item.get('flip_v', False):
             frame = cv2.flip(frame, 0)
         h, w = frame.shape[:2]
-        is_mobile = (self.format_var.get() == "mobile")
+        # Export frame callbacks run on a worker thread — use the plain cache
+        # refreshed on the Tk thread, never read a Tk variable from a worker.
+        is_mobile = getattr(self, '_fmt_is_mobile', None)
+        if is_mobile is None:
+            is_mobile = (self.format_var.get() == "mobile")
+        auto_rotate = getattr(self, '_auto_rotate_on', None)
+        if auto_rotate is None:
+            auto_rotate = bool(self.auto_rotate_var.get())
+        smart_fill = getattr(self, '_smart_fill_on', None)
+        if smart_fill is None:
+            smart_fill = bool(self.smart_fill_var.get())
         target_w = 540 if is_mobile else 960
         target_h = 960 if is_mobile else 540
-        if self.auto_rotate_var.get():
+        if auto_rotate:
             if target_w > target_h and w < h:
                 frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
                 h, w = frame.shape[:2]
             elif target_w < target_h and w > h:
                 frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 h, w = frame.shape[:2]
-        if self.smart_fill_var.get():
-            sf = max(target_w / w, target_h / h)
-            frame = cv2.resize(frame, (int(w * sf), int(h * sf)), interpolation=cv2.INTER_LINEAR)
-            h, w = frame.shape[:2]
-            x0 = (w - target_w) // 2
-            y0 = (h - target_h) // 2
-            frame = frame[y0:y0 + target_h, x0:x0 + target_w]
+        scale_val = float(item.get('scale', 1.0) or 1.0)
+        if smart_fill:
+            sf = max(target_w / w, target_h / h) * scale_val
+            new_w = max(1, int(round(w * sf)))
+            new_h = max(1, int(round(h * sf)))
+            resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            x0 = max(0, (new_w - target_w) // 2)
+            y0 = max(0, (new_h - target_h) // 2)
+            frame = resized[y0:y0 + target_h, x0:x0 + target_w]
         else:
-            sf = min(target_w / w, target_h / h)
-            frame = cv2.resize(frame, (int(w * sf), int(h * sf)), interpolation=cv2.INTER_LINEAR)
+            # Letterbox onto the exact preview canvas: the preview composites
+            # the fitted image onto a black canvas of this size, so the mask
+            # editor must use those same coordinates (not just the resized
+            # source, which is smaller whenever the aspect ratio doesn't
+            # exactly match 16:9 / 9:16).
+            sf = min(target_w / w, target_h / h) * scale_val
+            new_w = max(1, int(round(w * sf)))
+            new_h = max(1, int(round(h * sf)))
+            resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+            ox = max(0, (target_w - new_w) // 2)
+            oy = max(0, (target_h - new_h) // 2)
+            px1 = min(target_w, ox + new_w)
+            py1 = min(target_h, oy + new_h)
+            canvas[oy:py1, ox:px1] = resized[:py1 - oy, :px1 - ox]
+            frame = canvas
+
+        if frame.shape[:2] != (target_h, target_w):
+            frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+        # Match the Ken Burns zoom/pan the preview applies after fitting, so a
+        # mask edit started while the clip is zoomed still aligns with the
+        # person on screen.
+        if item.get('ken_burns_enabled', False):
+            t_now = self.playhead_t.get()
+            local_t = max(0.0, (t_now - float(item.get('tl_start', 0.0))) *
+                          float(item.get('speed', 1.0)))
+            clip_dur = max(self._item_duration(item), 0.01)
+            t_prog = min(local_t / clip_dur, 1.0)
+            kb_zoom_in = float(item.get('ken_burns_zoom_in', 1.0))
+            kb_zoom_out = float(item.get('ken_burns_zoom_out', 1.3))
+            kb_pan_x = float(item.get('ken_burns_pan_x', 0.0))
+            kb_pan_y = float(item.get('ken_burns_pan_y', 0.0))
+            zoom = kb_zoom_in + (kb_zoom_out - kb_zoom_in) * t_prog
+            frame = self._apply_kenburns_zoom_numpy(
+                frame, zoom, kb_pan_x, kb_pan_y, t_prog, target_w, target_h)
         return frame

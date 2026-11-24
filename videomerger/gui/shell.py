@@ -147,6 +147,12 @@ class ShellMixin:
         btn_opts = {"bg": "#333", "fg": "white", "bd": 0, "font": ("Segoe UI", 10)}
         tk.Label(inner_media, text="MEDIA IMPORT", bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 10, "bold")).pack(pady=10, anchor="w", padx=10)
         tk.Button(inner_media, text="➕ Add Video/Photo", command=self.add_media, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
+        self._media_drop_hint = tk.Label(
+            inner_media,
+            text="⬇  Drag & drop video, photos or audio here\n(or anywhere in this window)",
+            bg=C["raised"], fg=C["text_dim"], font=("Segoe UI", 8),
+            justify=tk.CENTER, bd=1, relief="ridge", padx=6, pady=8)
+        self._media_drop_hint.pack(fill=tk.X, padx=10, pady=(0, 8))
         tk.Button(inner_media, text="[ ] Add Placeholder", command=self.add_placeholder, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
 
         tk.Label(inner_media, text="OUTPUT FORMAT", bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 10, "bold")).pack(pady=(20, 5), anchor="w", padx=10)
@@ -166,6 +172,12 @@ class ShellMixin:
 
         tk.Label(inner_audio, text="BACKGROUND MUSIC", bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 10, "bold")).pack(pady=10, anchor="w", padx=10)
         tk.Button(inner_audio, text="🎵 Add Audio Track", command=self.add_bgm_track, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
+        tk.Button(inner_audio, text="🎬 Extract Audio from Video", command=self.extract_audio_from_selected, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
+        tk.Button(inner_audio, text="🔗 Attach Audio to Clip", command=self.attach_audio_to_selected, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
+        tk.Button(inner_audio, text="✂ Detach Audio from Clip", command=self.detach_audio_from_selected, **btn_opts).pack(fill=tk.X, padx=10, pady=5, ipady=4)
+        tk.Label(inner_audio, text="Tip: extracted/attached audio appears as an\naudio line on the timeline and can be edited\nlike any other track.",
+                 bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 8),
+                 justify=tk.LEFT).pack(anchor="w", padx=12, pady=(2, 8))
         tk.Label(inner_audio, text="ACTIVE TRACKS", bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 10, "bold")).pack(pady=(20, 5), anchor="w", padx=10)
 
         self.audio_list_frame = tk.Frame(inner_audio, bg=C["panel"])
@@ -312,6 +324,11 @@ Fade Blacks lifts shadows for a vintage film look.""")
 
         self._build_effect_controls(inner_effect)
 
+        # Drag-and-drop import + Delete-key removal work from anywhere in the
+        # main window (the handler itself ignores text-editing widgets).
+        self.root.bind("<Delete>", self._on_delete_key)
+        self._install_file_drop()
+
     def _build_player_panel(self, parent):
         self.preview_frame = parent
         self.preview_label = tk.Label(parent, bg="#000000",
@@ -352,7 +369,7 @@ Fade Blacks lifts shadows for a vintage film look.""")
         toolbar.pack(fill=tk.X, side=tk.TOP)
         toolbar.pack_propagate(False)
 
-        tk.Label(toolbar, text="TIMELINE (Dbl-Click: Vol | Right-Click: Del Pt | Ctrl+Click: Speech Ease)", bg="#111", fg="#666", font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
+        tk.Label(toolbar, text="TIMELINE (Dbl-Click: Vol | Right-Click: Del Pt | Ctrl+Click: Speech Ease | Del: Remove)", bg="#111", fg="#666", font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
 
         tk.Button(toolbar, text="✂️ Split at Playhead", bg=C["danger"], fg="white", bd=0, font=("Segoe UI", 8, "bold"), command=self.split_at_playhead).pack(side=tk.RIGHT, padx=3, pady=5)
         tk.Button(toolbar, text="✂️ Cut Region", bg=C["danger"], fg="white", bd=0, font=("Segoe UI", 8, "bold"), command=self.execute_cut).pack(side=tk.RIGHT, padx=3, pady=5)

@@ -31,8 +31,24 @@ class EffectsMotionMixin:
         selected_class = item.get('effect_selected_class', None)
         person_selected = selected_id >= 0 or selected_id == -2
 
-        # Run YOLO detection
-        yolo_objects = self._yolo_track(frame)
+        # Run YOLO detection (shared with any other effect inspecting this
+        # same frame via the per-frame detector cache)
+        yolo_objects = self._yolo_track(
+            frame, cache_key=self._yolo_cache_key(frame, item, t))
+
+        # Explicit selection wins. When the user clicked a specific detected
+        # object, follow THAT id directly rather than letting local patch
+        # correlation or appearance scoring drift onto a neighbour (typically
+        # the person standing to the right). This must run before Stage 1.
+        if yolo_objects and selected_id >= 0:
+            locked = next((p for p in yolo_objects if p.get('id') == selected_id), None)
+            if locked is not None:
+                cx, cy = locked['center'][1], locked['center'][0]
+                item['effect_track_miss_streak'] = 0
+                self._update_tracking_keyframe(
+                    item, frame, locked['center'], locked['bbox'],
+                    match_score=1.0, t=t)
+                return (cx, cy, locked['bbox'], True)
 
         # ── No object selected AND no template: pick closest to frame center ──
         if not person_selected and not has_template:
@@ -44,7 +60,7 @@ class EffectsMotionMixin:
             return (None, None, None, False)
 
         # ── Object selected (or template exists): use full tracking pipeline ──
-        predicted_center, predicted_bbox = self._predict_person_position(item, cur_w=w, cur_h=h)
+        predicted_center, predicted_bbox = self._predict_person_position(item, cur_w=w, cur_h=h, t=t)
         template = item.get('effect_person_template', None)
         face_buffer = item.get('effect_face_buffer', [])
         max_dim = max(h, w)
@@ -244,14 +260,16 @@ class EffectsMotionMixin:
             bbox = predicted_bbox if predicted_bbox is not None else None
             if bbox is None and has_keyframes:
                 frame_idx = int(t * 30)
-                _, interp_bbox = self._get_tracked_center_for_frame(item, frame_idx)
+                _, interp_bbox = self._get_tracked_center_for_frame(
+                    item, frame_idx, cur_w=w, cur_h=h)
                 bbox = interp_bbox if interp_bbox else None
             return (predicted_center[1], predicted_center[0], bbox, False)
 
         # ── Last resort: use keyframe interpolation ──
         if has_keyframes:
             frame_idx = int(t * 30)
-            interp_center, interp_bbox = self._get_tracked_center_for_frame(item, frame_idx)
+            interp_center, interp_bbox = self._get_tracked_center_for_frame(
+                item, frame_idx, cur_w=w, cur_h=h)
             if interp_center is not None:
                 return (interp_center[1], interp_center[0], interp_bbox, False)
 
@@ -323,11 +341,21 @@ class EffectsMotionMixin:
             person_top_y = int(bbox[1])
 
         tip_y = person_top_y - gap
-        tip_x = int(cx)
+        # A person whose bbox starts at the very top of the frame used to put
+        # the whole arrow (shaft + head) above the canvas, so nothing appeared.
+        # Keep the arrow on-screen by allowing a shorter shaft in that case.
+        tip_y = max(tip_y, arrow_head_h + 2)
+        shaft_top_y = max(2, tip_y - arrow_head_h - arrow_shaft_h)
+        # Land the arrow horizontally where the user clicked inside the
+        # subject (right side -> right side), rather than always on the head.
+        click_frac = float(item.get('motion_track_click_x_frac', 0.5))
+        if bbox is not None:
+            tip_x = int(bbox[0] + click_frac * bbox[2])
+        else:
+            tip_x = int(cx)
 
-        # Shaft top
-        shaft_top_y = tip_y - arrow_head_h - arrow_shaft_h
-        shaft_bot_y = tip_y - arrow_head_h
+        # Shaft bottom (top was clamped above so the arrow stays on-canvas)
+        shaft_bot_y = max(shaft_top_y + 1, tip_y - arrow_head_h)
 
         # Draw on a copy
         result = frame.copy()
@@ -354,8 +382,8 @@ class EffectsMotionMixin:
             thickness = max(1, int(2 * text_size))
             (tw, th), baseline = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
 
-            text_x = tip_x - tw // 2
-            text_y = shaft_top_y - int(base_dim * 0.015)
+            text_x = max(4, min(w - tw - 4, tip_x - tw // 2))
+            text_y = max(th + 4, shaft_top_y - int(base_dim * 0.015))
 
             # Background rectangle with rounded look
             pad = int(base_dim * 0.01)

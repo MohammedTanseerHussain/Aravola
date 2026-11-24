@@ -479,13 +479,13 @@ class Text3DUIMixin:
         try:
             cap = cv2.VideoCapture(path)
             if not cap.isOpened():
-                self.root.after(0, self._on_3d_text_autotrack_error, item, "Couldn't open the video file.")
+                self._post_ui(self._on_3d_text_autotrack_error, item, "Couldn't open the video file.")
                 return
             fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
             clip_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             clip_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             if clip_w <= 0 or clip_h <= 0:
-                self.root.after(0, self._on_3d_text_autotrack_error, item, "Couldn't read the video's dimensions.")
+                self._post_ui(self._on_3d_text_autotrack_error, item, "Couldn't read the video's dimensions.")
                 return
 
             frac_to_raw, _raw_to_frac = self._3d_text_fit_mapping(clip_w, clip_h, is_mobile, smart_fill, scale_val)
@@ -507,7 +507,7 @@ class Text3DUIMixin:
             cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, anchor_frame_idx))
             ok, frame0 = cap.read()
             if not ok:
-                self.root.after(0, self._on_3d_text_autotrack_error, item, "Couldn't read the starting frame.")
+                self._post_ui(self._on_3d_text_autotrack_error, item, "Couldn't read the starting frame.")
                 return
             gray0 = cv2.cvtColor(frame0, cv2.COLOR_BGR2GRAY)
 
@@ -523,7 +523,7 @@ class Text3DUIMixin:
             pts0 = cv2.goodFeaturesToTrack(gray0, maxCorners=200, qualityLevel=0.01,
                                             minDistance=7, mask=roi_mask, blockSize=7)
             if pts0 is None or len(pts0) < 8:
-                self.root.after(0, self._on_3d_text_autotrack_error, item,
+                self._post_ui(self._on_3d_text_autotrack_error, item,
                                  "Not enough visual detail there to track — try a spot with more texture.")
                 return
 
@@ -616,10 +616,10 @@ class Text3DUIMixin:
 
                 if step % 10 == 0:
                     pct = int(100 * step / total_steps)
-                    self.root.after(0, self._on_3d_text_autotrack_progress, pct)
+                    self._post_ui(self._on_3d_text_autotrack_progress, pct)
 
             if last_good_step < 3:
-                self.root.after(0, self._on_3d_text_autotrack_error, item,
+                self._post_ui(self._on_3d_text_autotrack_error, item,
                                  "Lost tracking almost immediately — try a spot with more visual detail.")
                 return
 
@@ -653,10 +653,10 @@ class Text3DUIMixin:
                 'map_params': {'clip_w': clip_w, 'clip_h': clip_h, 'is_mobile': is_mobile,
                                'smart_fill': smart_fill, 'scale_val': scale_val},
             }
-            self.root.after(0, self._on_3d_text_autotrack_done, item, track)
+            self._post_ui(self._on_3d_text_autotrack_done, item, track)
         except Exception as ex:
             traceback.print_exc()
-            self.root.after(0, self._on_3d_text_autotrack_error, item, f"Tracking failed: {ex}")
+            self._post_ui(self._on_3d_text_autotrack_error, item, f"Tracking failed: {ex}")
         finally:
             if cap is not None:
                 cap.release()

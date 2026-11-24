@@ -151,9 +151,29 @@ class ExportMixin:
         if hasattr(self, 'export_btn'):
             self.export_btn.config(state=tk.DISABLED)
 
-        threading.Thread(target=self._export_worker, args=(save_path,), daemon=True).start()
+        # Snapshot every Tk setting on the main thread; the worker must not
+        # touch Tk variables or widgets (fatal GIL error on Python 3.14).
+        settings = self._snapshot_export_settings()
+        threading.Thread(
+            target=self._export_worker, args=(save_path, settings), daemon=True
+        ).start()
 
-    def _export_worker(self, save_path):
+    def _snapshot_export_settings(self):
+        self._sync_ui_settings_cache()
+        return {
+            'is_mobile': (self.format_var.get() == "mobile"),
+            'smart_fill': bool(self.smart_fill_var.get()),
+            'auto_rotate': bool(self.auto_rotate_var.get()),
+            'effect_global_enabled': bool(self.effect_global_enabled.get()),
+            'filter_global_enabled': bool(self._filter_global_enabled.get()),
+            'filter_style': self._filter_style.get(),
+            'filter_intensity': self._filter_intensity.get(),
+            'filter_warmth': self._filter_warmth.get(),
+            'filter_saturation': self._filter_saturation.get(),
+            'filter_fade_blacks': self._filter_fade_blacks.get(),
+        }
+
+    def _export_worker(self, save_path, settings=None):
         _ensure_moviepy()
         bad_files = self._validate_video_files()
         if bad_files:
@@ -167,15 +187,18 @@ class ExportMixin:
                 "     version MoviePy expects (not the Ubuntu-repo version).\n"
                 "  3. Remove or replace the problematic clip and try again."
             )
-            self.root.after(0, self._on_export_validate_failed, msg)
+            self._post_ui(self._on_export_validate_failed, msg)
             return
 
-        self.root.after(0, lambda: self.status_label.config(
-            text="Rendering VFX and Media… Please wait.", fg="green"))
+        self._post_ui(self._on_export_render_started)
 
         # --- FIX 3: Longer OS-level delay so Windows fully releases file handles ---
         time.sleep(1.0)
-        self.process_merge(save_path)
+        self.process_merge(save_path, settings)
+
+    def _on_export_render_started(self):
+        self.status_label.config(
+            text="Rendering VFX and Media… Please wait.", fg="green")
 
     def _on_export_validate_failed(self, msg):
         self.status_label.config(text="Export cancelled — bad media file.", fg="red")
@@ -218,12 +241,13 @@ class ExportMixin:
 
         return [clip]
 
-    def process_merge(self, save_path):
-        is_mobile = (self.format_var.get() == "mobile")
+    def process_merge(self, save_path, settings=None):
+        settings = settings if settings is not None else self._snapshot_export_settings()
+        is_mobile = settings['is_mobile']
         target_w = 1080 if is_mobile else 1920
         target_h = 1920 if is_mobile else 1080
-        smart_fill = self.smart_fill_var.get()
-        auto_rotate = self.auto_rotate_var.get()
+        smart_fill = settings['smart_fill']
+        auto_rotate = settings['auto_rotate']
 
         final_clips = []
         keep_alive = []
@@ -391,7 +415,7 @@ class ExportMixin:
                              clip.set_position("center")]
                         ).set_duration(clip_dur)
 
-                if item.get('effect') == 'gold_outline' and self.effect_global_enabled.get():
+                if item.get('effect') == 'gold_outline' and settings['effect_global_enabled']:
                     clip = clip.fl(lambda gf, tt: self.apply_dreamy_angel_effect(gf(tt), item, tt))
 
                 if item.get('effect_thug_life_enabled', False):
@@ -420,7 +444,7 @@ class ExportMixin:
 
                 # ── COLOR FILTER (export) ─────────────────────────────────
                 try:
-                    filter_on = self._filter_global_enabled.get()
+                    filter_on = settings['filter_global_enabled']
                     per_clip = item.get('filter_enabled', False)
                     if per_clip:
                         filter_on = True
@@ -432,11 +456,11 @@ class ExportMixin:
                             fsat = item.get('filter_saturation', 1.0)
                             fb = item.get('filter_fade_blacks', 0.15)
                         else:
-                            fs = self._filter_style.get()
-                            fi = self._filter_intensity.get()
-                            fw = self._filter_warmth.get()
-                            fsat = self._filter_saturation.get()
-                            fb = self._filter_fade_blacks.get()
+                            fs = settings['filter_style']
+                            fi = settings['filter_intensity']
+                            fw = settings['filter_warmth']
+                            fsat = settings['filter_saturation']
+                            fb = settings['filter_fade_blacks']
                         _fs, _fi, _fw, _fsat, _fb = fs, fi, fw, fsat, fb
                         clip = clip.fl(lambda gf, tt, __fs=_fs, __fi=_fi, __fw=_fw, __fsat=_fsat, __fb=_fb:
                                        self.apply_color_filter(gf(tt), __fs, __fi, __fw, __fsat, __fb))
@@ -493,13 +517,21 @@ class ExportMixin:
                 a_clip = a_clip.set_start(float(aud.get('start_offset', 0.0)))
                 audio_layers.append(a_clip)
 
+            # Audio attached to title cards / images / placeholders.
+            for item in self.media_queue:
+                if item.get('type') == 'video':
+                    continue
+                attached = self._build_attached_audio_clip(item, keep_alive)
+                if attached is not None:
+                    audio_layers.append(attached)
+
             if audio_layers:
                 mixed_audio = CompositeAudioClip(audio_layers)
                 mixed_audio = mixed_audio.set_duration(final_video.duration)
                 final_video = final_video.set_audio(mixed_audio)
 
             progress_logger = _TkExportProgressLogger(
-                lambda pct: self.root.after(0, self._on_export_progress, pct)) if ProgressBarLogger else None
+                lambda pct: self._post_ui(self._on_export_progress, pct)) if ProgressBarLogger else None
             try:
                 final_video.write_videofile(
                     save_path, codec="libx264", audio_codec="aac",
@@ -513,10 +545,10 @@ class ExportMixin:
                     save_path, codec="libx264", audio_codec="aac",
                     fps=30, preset="ultrafast"
                 )
-            self.root.after(0, self.on_merge_success, save_path)
+            self._post_ui(self.on_merge_success, save_path)
 
         except Exception as e:
-            self.root.after(0, self.on_merge_error, str(e))
+            self._post_ui(self.on_merge_error, str(e))
         finally:
             if 'final_video' in locals():
                 try: final_video.close()

@@ -20,6 +20,13 @@ from .runtime import (
 class TrackingUIMixin:
     """Person selection and mask-painting interaction."""
 
+    def _store_selection_mask(self, item, mask, bbox, ref_wh, is_correction):
+        """Persist the selection-time silhouette and rebase any painted edits."""
+        if mask is not None and bbox is not None:
+            self._set_person_mask_template(item, mask, bbox, ref_wh=ref_wh)
+        self._rebase_person_mask_edits(item, bbox, reset=not is_correction)
+        self._invalidate_person_tracking()
+
     def _start_person_correct_mode(self):
         """Like _start_person_select_mode, but the next click CORRECTS the
         already-selected object's position at the CURRENT frame instead of
@@ -192,7 +199,7 @@ class TrackingUIMixin:
                 # Let this fall through to the next detector (or the
                 # "click closer" message) instead of confidently landing
                 # the arrow on someone on the other side of the frame.
-                max_click_dist = max(h_frame, w_frame) * 0.10
+                max_click_dist = max(h_frame, w_frame) * 0.06
                 if not containing and best_idx >= 0 and best_dist > max_click_dist:
                     print(f"[OBJ-SELECT] rejected: nearest object is {best_dist:.0f}px away (limit {max_click_dist:.0f}px) — falling through")
                     best_idx = -1
@@ -214,6 +221,11 @@ class TrackingUIMixin:
 
                     full_bbox = chosen['bbox']
                     full_center = chosen['center']
+                    # Remember where inside the person the user actually
+                    # clicked so the motion-track arrow lands on that side of
+                    # the subject instead of always on the head/centre.
+                    item['motion_track_click_x_frac'] = float(np.clip(
+                        (click_x - full_bbox[0]) / max(1, full_bbox[2]), 0.05, 0.95))
 
                     item['effect_selected_person'] = chosen.get('id', 0)
                     item['effect_yolo_locked'] = True
@@ -251,6 +263,8 @@ class TrackingUIMixin:
                     # frames' positions untouched and only clears the
                     # trajectory from this frame onward.
                     frame_idx0 = self._anchor_tracking_at(item, frame, full_center, full_bbox, is_correction)
+                    self._store_selection_mask(
+                        item, person_mask, full_bbox, (w_frame, h_frame), is_correction)
 
                     cname = chosen.get('class_name', 'object')
                     self.update_global_preview()
@@ -286,7 +300,7 @@ class TrackingUIMixin:
                         if dist < best_dist:
                             best_dist = dist
                             best_label = i
-                    max_click_dist = max(h_frame, w_frame) * 0.10
+                    max_click_dist = max(h_frame, w_frame) * 0.06
                     if best_label > 0 and best_dist > max_click_dist:
                         best_label = -1
                 if best_label > 0:
@@ -316,6 +330,8 @@ class TrackingUIMixin:
                     # Anchor the tracking chain here -- see the note in the
                     # YOLO branch above for full vs. correction behaviour.
                     frame_idx0 = self._anchor_tracking_at(item, frame, full_center, full_bbox, is_correction)
+                    self._store_selection_mask(
+                        item, person_mask, full_bbox, (w_frame, h_frame), is_correction)
 
                     self.update_global_preview()
                     self._person_status_label.config(
@@ -364,6 +380,8 @@ class TrackingUIMixin:
                 return
 
             chosen = persons[best_idx]
+            item['motion_track_click_x_frac'] = float(np.clip(
+                (click_x - chosen['bbox'][0]) / max(1, chosen['bbox'][2]), 0.05, 0.95))
             item['effect_selected_person'] = -2  # sentinel: selected via fallback (no YOLO ID)
             item['effect_yolo_locked'] = False
             self._effect_selected_person.set(-2)
@@ -379,6 +397,8 @@ class TrackingUIMixin:
                 item['effect_face_buffer'] = [template]
 
             frame_idx0 = self._anchor_tracking_at(item, frame, chosen['center'], chosen['bbox'], is_correction)
+            self._store_selection_mask(
+                item, mask, chosen['bbox'], (w_frame, h_frame), is_correction)
             self.update_global_preview()
             bx, by, bw, bh = chosen['bbox']
             self._person_status_label.config(
@@ -491,6 +511,7 @@ class TrackingUIMixin:
             return
         item = self.media_queue[self.selected_idx]
         item['effect_selected_person'] = person_id
+        item['motion_track_click_x_frac'] = 0.5
         has_yolo = any('id' in p for p in self._detected_persons) if self._detected_persons else False
         item['effect_yolo_locked'] = has_yolo
         self._effect_selected_person.set(person_id)
@@ -529,6 +550,13 @@ class TrackingUIMixin:
         item['effect_face_buffer'] = []
         item['effect_mask_user_edited'] = False
         item['effect_selected_class'] = None
+        item['effect_person_mask_template'] = None
+        item['effect_person_mask_template_bbox'] = None
+        item['effect_person_mask_template_ref_wh'] = None
+        item['effect_mask_painting'] = None
+        item['effect_drawn_mask'] = None
+        item['effect_mask_paint_ref_bbox'] = None
+        self._invalidate_person_tracking()
         self._effect_selected_person.set(-1)
         self._detected_persons = []
         self._update_person_buttons()
@@ -565,8 +593,25 @@ class TrackingUIMixin:
             is_mobile = (self.format_var.get() == "mobile")
             target_w = 540 if is_mobile else 960
             target_h = 960 if is_mobile else 540
+            if (w_raw, h_raw) != (target_w, target_h):
+                frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                h_raw, w_raw = target_h, target_w
 
-            if item.get('effect_mask_painting') is None:
+            # Anchor of the subject on this exact frame.  Painted strokes are
+            # stored relative to this bbox and warped with it later.
+            bbox_now = self._get_person_bbox_for_item(frame, item)
+
+            painting = item.get('effect_mask_painting')
+            old_bbox = item.get('effect_mask_paint_ref_bbox')
+            if painting is not None and old_bbox is not None and bbox_now is not None:
+                ph, pw = painting.shape[:2]
+                warped = self._warp_person_mask_to_bbox(
+                    painting, old_bbox, bbox_now, pw, ph)
+                if warped is not None:
+                    item['effect_mask_painting'] = painting = warped
+                item['effect_mask_paint_ref_bbox'] = tuple(float(v) for v in bbox_now)
+
+            if painting is None:
                 # Always generate mask from the CURRENT frame so outline
                 # matches the displayed frame (not the stale selection-time frame)
                 selected_id = int(item.get('effect_selected_person', -1))
@@ -575,26 +620,27 @@ class TrackingUIMixin:
                 else:
                     mp_mask = self._get_mediapipe_mask(frame)
                 if mp_mask is not None and mp_mask.max() > 0:
-                    mp_mask = cv2.resize(mp_mask, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-                    item['effect_mask_painting'] = mp_mask.copy()
+                    if mp_mask.shape[:2] != (target_h, target_w):
+                        mp_mask = cv2.resize(mp_mask, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                    item['effect_mask_painting'] = painting = mp_mask.copy()
                 else:
-                    item['effect_mask_painting'] = np.zeros((target_h, target_w), dtype=np.float32)
+                    item['effect_mask_painting'] = painting = np.zeros((target_h, target_w), dtype=np.float32)
+                item['effect_mask_paint_ref_bbox'] = (
+                    tuple(float(v) for v in bbox_now) if bbox_now is not None else None)
             if item.get('effect_drawn_mask') is None:
                 item['effect_drawn_mask'] = np.zeros((target_h, target_w), dtype=np.float32)
-            # Cache the base person mask at display resolution for stable editing preview
-            painting = item.get('effect_mask_painting')
-            if painting is not None:
-                item['effect_editing_base_mask'] = painting.copy()
-            else:
-                item['effect_editing_base_mask'] = np.ones((target_h, target_w), dtype=np.float32)
 
-            # Ensure mask is at display resolution (re-init if wrong size)
             painting = item.get('effect_mask_painting')
+            # Ensure mask is at display resolution (re-init if wrong size)
             if painting is not None:
                 ph, pw = painting.shape[:2]
                 if ph != target_h or pw != target_w:
                     painting = cv2.resize(painting, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
                     item['effect_mask_painting'] = painting
+            # Cache the base person mask at display resolution for stable editing preview
+            item['effect_editing_base_mask'] = (
+                painting.copy() if painting is not None
+                else np.ones((target_h, target_w), dtype=np.float32))
 
             h, w = target_h, target_w
             self._mask_edit_btn.config(text="Stop Editing Outline", bg="#b71c1c")
@@ -667,35 +713,27 @@ class TrackingUIMixin:
         sy = h / max(1, disp_h)
         cx = int((ex - ox) * sx)
         cy = int((ey - oy) * sy)
-        radius = self._mask_brush_size.get()
+        # Brush size is given in DISPLAY pixels; convert it to mask pixels so
+        # the on-screen tip is the same physical size regardless of canvas
+        # resolution.  Line width is the full diameter (2 * radius).
+        radius = float(self._mask_brush_size.get())
+        tip_r = max(1, int(round(radius * sx)))
+        thickness = max(1, 2 * tip_r)
         erase = self._mask_erase_mode.get() == "erase"
-        tip_r = max(2, radius // 6)
-        if erase:
-            cv2.circle(mask, (cx, cy), tip_r, 0.0, -1)
-            if hasattr(self, '_mask_last_x'):
-                lx = int((self._mask_last_x - ox) * sx)
-                ly = int((self._mask_last_y - oy) * sy)
-                cv2.line(mask, (lx, ly), (cx, cy), 0.0, max(1, tip_r))
-            drawn = item.get('effect_drawn_mask')
-            if drawn is not None and drawn.shape[:2] == (h, w):
-                cv2.circle(drawn, (cx, cy), tip_r, 0.0, -1)
-                if hasattr(self, '_mask_last_x'):
-                    lx = int((self._mask_last_x - ox) * sx)
-                    ly = int((self._mask_last_y - oy) * sy)
-                    cv2.line(drawn, (lx, ly), (cx, cy), 0.0, max(1, tip_r))
-        else:
-            cv2.circle(mask, (cx, cy), tip_r, 1.0, -1)
-            if hasattr(self, '_mask_last_x'):
-                lx = int((self._mask_last_x - ox) * sx)
-                ly = int((self._mask_last_y - oy) * sy)
-                cv2.line(mask, (lx, ly), (cx, cy), 1.0, max(1, tip_r))
-            drawn = item.get('effect_drawn_mask')
-            if drawn is not None and drawn.shape[:2] == (h, w):
-                cv2.circle(drawn, (cx, cy), tip_r, 1.0, -1)
-                if hasattr(self, '_mask_last_x'):
-                    lx = int((self._mask_last_x - ox) * sx)
-                    ly = int((self._mask_last_y - oy) * sy)
-                    cv2.line(drawn, (lx, ly), (cx, cy), 1.0, max(1, tip_r))
+        value = 0.0 if erase else 1.0
+        drawn = item.get('effect_drawn_mask')
+        drawn_ok = drawn is not None and drawn.shape[:2] == (h, w)
+
+        if hasattr(self, '_mask_last_x'):
+            lx = int((self._mask_last_x - ox) * sx)
+            ly = int((self._mask_last_y - oy) * sy)
+            cv2.line(mask, (lx, ly), (cx, cy), value, thickness)
+            if drawn_ok:
+                cv2.line(drawn, (lx, ly), (cx, cy), value, thickness)
+        cv2.circle(mask, (cx, cy), tip_r, value, -1)
+        if drawn_ok:
+            cv2.circle(drawn, (cx, cy), tip_r, value, -1)
+
         self._mask_last_x = ex
         self._mask_last_y = ey
         self._debounced_preview(interactive=True)
@@ -710,5 +748,7 @@ class TrackingUIMixin:
         item['effect_mask_painting'] = None
         item['effect_drawn_mask'] = None
         item['effect_mask_user_edited'] = False
+        item['effect_mask_paint_ref_bbox'] = None
+        self._invalidate_person_tracking()
         self.update_global_preview()
         self.status_label.config(text="Outline mask cleared", fg=C["accent3"])

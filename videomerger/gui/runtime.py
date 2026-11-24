@@ -38,7 +38,7 @@ if not hasattr(PIL.Image, "ANTIALIAS"):
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
-from ..config import HAAR_CASCADE
+from ..config import HAAR_CASCADE, VIDEO_EXTENSIONS
 
 # --- IMAGEMAGICK PATH ---
 os.environ["IMAGEMAGICK_BINARY"] = r"C:\Program Files\ImageMagick-7.1.2-Q16-HDRI\magick.exe"
@@ -332,8 +332,9 @@ def extract_waveform_samples(path, n_samples=200):
     if not _MOVIEPY_LOADED:
         return None
     try:
-        ext = path.lower().split(".")[-1]
-        if ext in ("mp4", "mov", "avi", "mkv", "webm"):
+        suffix = "." + path.lower().rsplit(".", 1)[-1] if "." in path else ""
+        is_video = suffix in VIDEO_EXTENSIONS
+        if is_video:
             clip = VideoFileClip(path)
             audio = clip.audio
         else:
@@ -353,7 +354,7 @@ def extract_waveform_samples(path, n_samples=200):
         if mx > 0:
             frames /= mx
 
-        if ext in ("mp4", "mov", "avi", "mkv", "webm"):
+        if is_video:
             clip.close()
         else:
             audio.close()

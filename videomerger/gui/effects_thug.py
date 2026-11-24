@@ -186,8 +186,12 @@ class EffectsThugMixin:
         try:
             gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
             face_roi = gray[roi_y0:roi_y1, roi_x0:roi_x1]
-            eye_cascade = cv2.CascadeClassifier(
-                cv2.data.haarcascades + "haarcascade_eye.xml")
+            # Some OpenCV wheels ship without the optional eye cascade; don't
+            # ask CascadeClassifier to open a missing file (it logs an error).
+            eye_path = cv2.data.haarcascades + "haarcascade_eye.xml"
+            if not os.path.isfile(eye_path):
+                return None
+            eye_cascade = cv2.CascadeClassifier(eye_path)
             if eye_cascade.empty():
                 return None
             eyes = eye_cascade.detectMultiScale(face_roi, 1.1, 4, minSize=(6, 6))
@@ -342,7 +346,7 @@ class EffectsThugMixin:
                 glass_w = int(fw * 1.05)
                 base_angle = 0.0
             neck_cx = eye_cx
-            neck_y = (fy + fh) + int(fh * 0.35)         # chin + neck offset
+            neck_y = (fy + fh) + int(fh * 0.65)         # below the chin, on the neck
             cap_cx = eye_cx
             cap_anchor_y = fy + int(fh * 0.15)          # brim sits just above the eyebrows
         else:
@@ -369,7 +373,7 @@ class EffectsThugMixin:
             eye_cx = median_x
             eye_y = head_top + int(head_h_est * 0.45)   # eyes ~45% down from crown
             neck_cx = eye_cx
-            neck_y = head_top + int(head_h_est * 1.15)  # just below the chin
+            neck_y = head_top + int(head_h_est * 1.35)  # below the chin, on the neck
             glass_w = int(head_w_est * 1.05)
             base_angle = 0.0
             cap_cx = eye_cx
@@ -385,7 +389,11 @@ class EffectsThugMixin:
         glass_h = glasses_img.height if glasses_img is not None else int(glass_w * 0.2)
         chain_h = chain_img.height if chain_img is not None else int(chain_w * 0.84)
         cap_h = cap_img.height if cap_img is not None else int(cap_w * 0.6)
+        # Keep accessories inside the canvas: a face near the top of the frame
+        # used to push the cap entirely off-screen.
+        cap_anchor_y = max(cap_anchor_y, cap_h // 2 + 3)
         cap_cy = cap_anchor_y - cap_h // 2
+        neck_y = min(neck_y, h - chain_h // 2 - 3)
 
         result = frame.copy()
         t = max(0.0, float(clip_t))
@@ -439,31 +447,13 @@ class EffectsThugMixin:
         h, w = frame.shape[:2]
         if h == 0 or w == 0:
             return frame
-        selected_id = int(item.get('effect_selected_person', -1))
-        if selected_id >= 0 or selected_id == -2:
-            mask = self._get_selected_person_mask(frame, item, t=t)
-        else:
-            mask = self._get_mediapipe_mask(frame)
-            if mask is None:
-                persons = self._detect_all_persons(frame)
-                if persons:
-                    cy_mid, cx_mid = h // 2, w // 2
-                    best = min(persons, key=lambda p: (
-                        (p['center'][0] - cy_mid) ** 2 + (p['center'][1] - cx_mid) ** 2))
-                    mask = self._generate_mask_from_bbox(frame, best['bbox'])
+        mask = self._get_edited_person_mask(frame, item, t=t)
         if mask is None or mask.max() < 0.01:
             return frame
         if mask.shape[:2] != (h, w):
             mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
         original_mask = mask.copy()
-        bbox = None
-        if selected_id >= 0:
-            yolo_persons = self._yolo_track(frame)
-            if yolo_persons:
-                for p in yolo_persons:
-                    if p['id'] == selected_id:
-                        bbox = p['bbox']
-                        break
+        bbox = self._get_person_bbox_for_item(frame, item, t=t)
         result = self._create_thug_life_effect(
             frame, mask, None, None, 0, 0, 1.0, original_mask, bbox=bbox, clip_t=t,
             style=item.get('thug_style', 'realistic'),

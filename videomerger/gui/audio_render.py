@@ -5,6 +5,8 @@ Split mechanically from the legacy desktop application.  See
 """
 from __future__ import annotations
 
+import traceback
+
 from .runtime import *  # noqa: F401,F403
 from .runtime import (
     HAS_PYGAME,
@@ -251,6 +253,35 @@ class AudioRenderMixin:
 
         return audio_clip.fl(safe_audio_filter, keep_duration=False).set_duration(total_dur)
 
+    def _build_attached_audio_clip(self, item, keep_alive=None):
+        """Audio layer attached to a title card, image or placeholder clip.
+
+        Attached audio starts with the clip, respects the clip's duration and
+        volume envelope, and is intentionally skipped for video clips (their
+        embedded audio already travels with the video).
+        """
+        if item.get('type') == 'video' or item.get('muted', False):
+            return None
+        path = item.get('audio_path')
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            ac = AudioFileClip(path)
+        except Exception:
+            return None
+        if keep_alive is not None:
+            keep_alive.append(ac)
+        target_dur = max(0.05, self._item_duration(item))
+        offset = max(0.0, float(item.get('audio_offset', 0.0) or 0.0))
+        file_dur = float(getattr(ac, 'duration', 0.0) or 0.0)
+        if file_dur > 0:
+            offset = min(offset, max(0.0, file_dur - 0.01))
+            end = min(file_dur, offset + target_dur)
+            if end > offset:
+                ac = ac.subclip(offset, end)
+        ac = self._apply_audio_filters(ac, item, target_dur)
+        return ac.set_start(float(item.get('tl_start', 0.0)))
+
     def _build_preview_audio(self):
         _ensure_pygame()
         _ensure_moviepy()
@@ -302,6 +333,14 @@ class AudioRenderMixin:
                     new_audio = self._apply_audio_filters(c, item, target_dur)
                     new_audio = new_audio.set_start(float(item.get('tl_start', 0.0)))
                     audio_clips.append(new_audio)
+
+            # Audio attached to title cards, images and placeholders.
+            for item in self.media_queue:
+                if item.get('type') == 'video':
+                    continue
+                attached = self._build_attached_audio_clip(item, keep_alive)
+                if attached is not None:
+                    audio_clips.append(attached)
 
             for bgm in self.bgm_tracks:
                 if not bgm.get('muted', False):

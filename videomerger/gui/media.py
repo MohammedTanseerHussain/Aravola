@@ -15,6 +15,7 @@ from .runtime import (
     _ensure_pygame,
     pygame,
 )
+from ..config import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 
 
 class MediaMixin:
@@ -23,6 +24,7 @@ class MediaMixin:
     def create_clip_model(self, mtype, path="", name=""):
         return {
             'type': mtype, 'path': path, 'name': name,
+            'audio_path': '', 'audio_offset': 0.0,
             'clip_start': 0.0, 'clip_end': 0.0, 'speed': 1.0, 'value': 5.0,
             'rotation': 0, 'flip_h': False, 'flip_v': False,
             'volume': 1.0, 'muted': False, 'mute_regions': [],
@@ -99,19 +101,108 @@ class MediaMixin:
             '3d_cam_speed': 8.0,     # world units per second (forward along Z)
         }
 
+    def _classify_media_path(self, path):
+        """Return 'video', 'image', 'audio' or None for a dropped/selected file."""
+        ext = os.path.splitext(path or "")[1].lower()
+        if ext in AUDIO_EXTENSIONS:
+            return 'audio'
+        if ext in IMAGE_EXTENSIONS:
+            return 'image'
+        if ext in VIDEO_EXTENSIONS:
+            return 'video'
+        return None
+
     def add_media(self):
         _ensure_moviepy()
-        paths = filedialog.askopenfilenames(filetypes=[("Media", "*.mp4 *.mov *.jpg *.png")])
-        if paths: self.save_state()
-        for p in paths:
-            ext = p.lower().split('.')[-1]
-            mtype = 'image' if ext in ['jpg', 'jpeg', 'png'] else 'video'
-            self.media_queue.append(self.create_clip_model(mtype, p, os.path.basename(p)))
+        video_globs = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
+        image_globs = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
+        audio_globs = " ".join(f"*{ext}" for ext in sorted(AUDIO_EXTENSIONS))
+        paths = filedialog.askopenfilenames(filetypes=[
+            ("Media", f"{video_globs} {image_globs} {audio_globs}"),
+            ("Video", video_globs),
+            ("Images", image_globs),
+            ("Audio", audio_globs),
+            ("All files", "*.*"),
+        ])
         if paths:
+            self.add_media_paths(paths)
+
+    def add_media_paths(self, paths):
+        """Import files from the browse dialog, a drop, or the API bridge.
+
+        Video/photo files become timeline clips; audio files go straight to
+        the Audio tab's track list so they can be positioned independently.
+        """
+        _ensure_moviepy()
+        cleaned = []
+        skipped = []
+        for raw in paths or []:
+            path = os.path.abspath(os.path.expanduser(str(raw)))
+            kind = self._classify_media_path(path)
+            if kind is None:
+                skipped.append(os.path.basename(path))
+            elif os.path.exists(path):
+                cleaned.append((kind, path))
+            else:
+                skipped.append(os.path.basename(path))
+        if not cleaned:
+            if skipped:
+                messagebox.showwarning(
+                    "Import",
+                    "No supported media files were found:\n\n" + "\n".join(skipped[:10]))
+            return
+
+        self.save_state()
+        visual = [(kind, path) for kind, path in cleaned if kind != 'audio']
+        audio = [path for kind, path in cleaned if kind == 'audio']
+
+        if visual:
+            for kind, path in visual:
+                self.media_queue.append(
+                    self.create_clip_model(kind, path, os.path.basename(path)))
             self.selected_idx = len(self.media_queue) - 1
-            self.playhead_t.set(0.0)
-            self.update_global_preview()
+            self.selected_audio_idx = None
+            self._preview_base_cache.clear()
+            self._invalidate_person_tracking()
             self.refresh_timeline()
+            # Park the playhead on the newly added clip so its first frame is
+            # visible immediately (previously the preview stayed on whatever
+            # old clip happened to sit under the playhead).
+            item = self.media_queue[self.selected_idx]
+            self._set_playhead(float(item.get('tl_start', 0.0)), preview=False)
+            self.refresh_timeline()
+            self.render_inspector()
+            self.refresh_effects_tab()
+            self.update_global_preview()
+
+        if audio:
+            self._add_audio_paths(audio, save_state=False)
+
+        if skipped:
+            messagebox.showwarning(
+                "Import",
+                "Skipped unsupported or missing files:\n\n" + "\n".join(skipped[:10]))
+
+    def _install_file_drop(self):
+        """Enable drag-and-drop of media files onto the editor window."""
+        try:
+            from .dnd import install_file_drop
+            # The Windows WndProc may fire at odd moments; it must only queue
+            # the paths and let the Tk main thread perform the actual import.
+            self._file_drop = install_file_drop(
+                self.root, lambda paths: self._post_ui(self._on_files_dropped, paths))
+        except Exception as exc:
+            self._file_drop = None
+            print(f"[DND] File drop disabled: {exc}")
+
+    def _on_files_dropped(self, paths):
+        try:
+            self.add_media_paths(paths)
+            if paths:
+                self.status_label.config(
+                    text=f"Imported {len(paths)} dropped file(s)", fg=C["accent3"])
+        except Exception as exc:
+            messagebox.showerror("Import failed", str(exc))
 
     def add_title_card(self):
         _ensure_moviepy()
@@ -159,16 +250,25 @@ class MediaMixin:
     def fill_placeholder(self):
         path = filedialog.askopenfilename()
         if not path: return
+        kind = self._classify_media_path(path)
+        if kind == 'audio':
+            return messagebox.showwarning(
+                "Replace Placeholder",
+                "Audio files belong on the Audio tab. Select the placeholder "
+                "with a photo or video file instead.")
+        if kind is None:
+            return messagebox.showwarning(
+                "Replace Placeholder", "Choose a photo or video file.")
         self.save_state()
-        ext = path.lower().split('.')[-1]
 
         if self.selected_idx is not None:
             item = self.media_queue[self.selected_idx]
             item['path'] = path
-            item['type'] = 'image' if ext in ['jpg', 'jpeg', 'png'] else 'video'
+            item['type'] = kind
             item['name'] = os.path.basename(path)
             item['clip_start'] = 0.0
             item['clip_end'] = 0.0
+            self._preview_base_cache.clear()
 
         self.update_global_preview()
         self.refresh_timeline()
@@ -310,20 +410,51 @@ class MediaMixin:
             except: pass
 
         if self.selected_audio_idx is not None:
-            del self.bgm_tracks[self.selected_audio_idx]
+            old_idx = self.selected_audio_idx
+            del self.bgm_tracks[old_idx]
             self._refresh_audio_list()
+            self.selected_audio_idx = (
+                min(old_idx, len(self.bgm_tracks) - 1) if self.bgm_tracks else None)
         elif self.selected_idx is not None:
-            item_to_del = self.media_queue[self.selected_idx]
+            old_idx = self.selected_idx
+            item_to_del = self.media_queue[old_idx]
             if item_to_del.get('path'):
                 self._close_cached_clip_for(item_to_del['path'])
-            del self.media_queue[self.selected_idx]
+            if item_to_del.get('audio_path'):
+                self._close_cached_clip_for(item_to_del['audio_path'])
+                self.waveforms.pop(f"wave_{item_to_del['audio_path']}", None)
+            del self.media_queue[old_idx]
+            self.selected_idx = (
+                min(old_idx, len(self.media_queue) - 1) if self.media_queue else None)
 
-        self.selected_idx = None
-        self.selected_audio_idx = None
         self.timeline_dirty = True
-        self.update_global_preview()
+        self._preview_base_cache.clear()
+        self._invalidate_person_tracking()
         self.refresh_timeline()
+        if self.selected_idx is not None:
+            self._ensure_playhead_on_selected()
+        self.update_global_preview()
         self.render_inspector()
+        self.refresh_effects_tab()
+        if self.selected_audio_idx is not None:
+            self._refresh_audio_list()
+
+    def _on_delete_key(self, event):
+        """Delete the selected clip/audio track, but never steal a text edit."""
+        widget = getattr(event, 'widget', None)
+        try:
+            if widget is not None and widget.winfo_toplevel() is not self.root:
+                return None   # popup / dialog owns the key
+            widget_class = widget.winfo_class() if widget is not None else ""
+        except Exception:
+            widget_class = ""
+        if widget_class in {
+            "Entry", "Text", "TEntry", "TCombobox", "TSpinbox",
+            "Spinbox", "Listbox",
+        }:
+            return None
+        self.delete_selected()
+        return "break"
 
     def split_at_playhead(self):
         t = self.playhead_t.get()

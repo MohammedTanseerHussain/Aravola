@@ -90,7 +90,7 @@ class EffectsCanopyMixin:
         fog_color = fog_far.reshape(1, 1, 3) * (1.0 - fog_proximity[..., np.newaxis]) + \
                     fog_near.reshape(1, 1, 3) * fog_proximity[..., np.newaxis]
         fog_layer = fog_color * fog_t[..., np.newaxis]
-        fog_alpha = np.clip(fog_t * 0.6 * fog_density, 0, 0.6)
+        fog_alpha = np.clip(fog_t * 0.42 * fog_density, 0, 0.45)
         combined = combined * (1.0 - fog_alpha[..., np.newaxis]) + fog_layer * fog_alpha[..., np.newaxis]
 
         # ════════════════════════════════════════════════════════════════
@@ -114,12 +114,11 @@ class EffectsCanopyMixin:
 
         if is_forest:
             num_rays = 12
-            spread_total = 2.6 * ray_width
+            spread_total = 2.4 * ray_width
         else:
             num_rays = 14
-            spread_total = 1.1 * ray_width
+            spread_total = 1.0 * ray_width
 
-        ray_layer = np.zeros((h, w, 3), dtype=np.float32)
         ray_strength = np.zeros((h, w), dtype=np.float32)
         ray_spread_angles = np.linspace(-spread_total / 2, spread_total / 2, num_rays)
 
@@ -130,13 +129,15 @@ class EffectsCanopyMixin:
             cross = dx * rdy - dy * rdx
 
             if is_forest:
-                ray_w_px = (45 + (i % 4) * 20) * ray_width
+                ray_w_px = (26 + (i % 4) * 10) * ray_width
                 ray_falloff = np.exp(-0.5 * (np.abs(cross) / max(ray_w_px, 1.0))**2.0)
-                intensity = 1.0 if i % 4 == 0 else (0.6 if i % 4 == 1 else (0.85 if i % 4 == 2 else 0.4))
+                intensity = 1.0 if i % 4 == 0 else (0.7 if i % 4 == 1 else (0.9 if i % 4 == 2 else 0.5))
             else:
-                ray_w_px = (20 + i * 6) * ray_width
-                ray_falloff = np.exp(-0.5 * (np.abs(cross) / max(ray_w_px, 1.0))**2)
-                intensity = [0.6, 1.0, 0.8, 0.5, 0.9, 0.7, 1.0, 0.6, 0.8, 0.7, 1.0, 0.5, 0.9, 0.6][i]
+                # Uniform, narrow shafts with a soft angular envelope. The old
+                # width growing with i (20..98px) made one giant triangle.
+                ray_w_px = (16 + (i % 5) * 5) * ray_width
+                ray_falloff = np.exp(-0.5 * (np.abs(cross) / max(ray_w_px, 1.0))**2) ** 1.4
+                intensity = 0.55 + 0.45 * (1.0 - abs(ray_spread_angles[i]) / max(spread_total / 2, 1e-6))
 
             along = dx * rdx + dy * rdy
             along_clipped = np.clip(along, 0, diag)
@@ -145,55 +146,38 @@ class EffectsCanopyMixin:
                 dist_fade = np.clip(1.0 / (1.0 + (along_clipped / (diag * 0.40))**1.2), 0, 1)
                 fog_absorb = np.clip(1.0 - fog_mask * 0.35, 0.08, 1.0)
             else:
-                dist_fade = np.clip(1.0 / (1.0 + along_clipped / (diag * 0.35)), 0, 1)
+                dist_fade = np.clip(1.0 / (1.0 + along_clipped / (diag * 0.30)), 0, 1)
                 fog_absorb = np.clip(1.0 - fog_mask * 0.35, 0.15, 1.0)
 
             this_ray = ray_falloff * dist_fade * fog_absorb * flicker * intensity
             ray_strength = np.maximum(ray_strength, this_ray)
-            if is_forest:
-                col_var = ray_color * (0.92 + 0.08 * np.sin(i * 1.7))
-            else:
-                col_var = ray_color * (0.85 + 0.15 * np.sin(i * 1.7))
-            ray_layer += this_ray[..., np.newaxis] * col_var.reshape(1, 1, 3)
 
-        # ── Composite rays onto frame (additive, safe) ──
-        ray_strength = np.clip(ray_strength, 0, 1)
-        if is_forest:
-            ray_alpha = np.clip(ray_strength * ray_intensity * 0.85, 0, 0.95)
-        else:
-            ray_alpha = np.clip(ray_strength * ray_intensity * 0.55, 0, 0.7)
-
-        ray_rgb = np.clip(ray_layer, 0, 255)
-        combined = np.clip(combined + ray_rgb * ray_alpha[..., np.newaxis], 0, 255)
+        # One shared warm colour and a small blur: never sum 14 coloured copies
+        # (that was clipping to white and turning the rays into hard wedges).
+        ray_strength = cv2.GaussianBlur(np.clip(ray_strength, 0, 1), (0, 0), max(2.0, min(h, w) * 0.004))
+        ray_alpha = np.clip(ray_strength * ray_intensity * (0.5 if is_forest else 0.42), 0, 0.65)
+        combined = np.clip(combined + ray_alpha[..., np.newaxis] * ray_color.reshape(1, 1, 3), 0, 255)
 
         # ── Core glow (light source — bright hot center like real sun) ──
         if show_light_source:
-            if is_forest:
-                core_r = diag * 0.06
-                core_pow = 2.2
-            else:
-                core_r = diag * 0.05
-                core_pow = 2.5
-            core_dist = np.sqrt((dx / max(core_r * 2.0, 1.0))**2 + (dy / max(core_r * 1.4, 1.0))**2)
-            core_mask = np.clip(1.0 - core_dist, 0, 1) ** core_pow
+            core_r = diag * 0.035
+            core_dist = np.sqrt((dx / max(core_r * 2.0, 1.0))**2 + (dy / max(core_r * 1.5, 1.0))**2)
+            core_mask = np.clip(1.0 - core_dist, 0, 1) ** 2.5
 
             # Bright white-hot center (like real sun), transitioning to warm gold
-            hot_center = np.clip(1.0 - core_dist * 0.6, 0, 1) ** 3.0
-            hot_color = np.array([255.0, 248.0, 220.0], dtype=np.float32)
-            warm_color = np.array([min(255, warm_r + 20), min(255, warm_g + 15), min(255, warm_b + 8)], dtype=np.float32)
-            # Inner white-hot glow layer
-            combined += hot_center[..., np.newaxis] * hot_color.reshape(1, 1, 3) * 0.7 * ray_intensity * flicker
-            # Outer warm glow layer
-            core_strength = core_mask * ray_intensity * flicker
-            combined += core_strength[..., np.newaxis] * warm_color.reshape(1, 1, 3) * 0.3
+            hot_center = np.clip(1.0 - core_dist * 0.7, 0, 1) ** 3.0
+            hot_color = np.array([255.0, 246.0, 214.0], dtype=np.float32)
+            warm_color = np.array([min(255, warm_r + 12), min(255, warm_g + 8), min(255, warm_b + 4)], dtype=np.float32)
+            combined += hot_center[..., np.newaxis] * hot_color.reshape(1, 1, 3) * 0.16 * ray_intensity * flicker
+            combined += core_mask[..., np.newaxis] * warm_color.reshape(1, 1, 3) * 0.10 * ray_intensity * flicker
             combined = np.clip(combined, 0, 255)
 
             # ── Wide warm haze around light source ──
-            haze_r = diag * 0.20
+            haze_r = diag * 0.22
             haze_dist = np.sqrt((dx / max(haze_r, 1.0))**2 + (dy / max(haze_r, 1.0))**2)
-            haze_mask = np.clip(1.0 - haze_dist, 0, 1) ** 1.5
-            haze_color = np.array([min(255, warm_r + 12), min(255, warm_g + 8), min(255, warm_b)], dtype=np.float32)
-            haze_alpha = haze_mask * 0.15 * ray_intensity * flicker
+            haze_mask = np.clip(1.0 - haze_dist, 0, 1) ** 1.8
+            haze_color = np.array([min(255, warm_r + 8), min(255, warm_g + 5), min(255, warm_b)], dtype=np.float32)
+            haze_alpha = haze_mask * 0.06 * ray_intensity * flicker
             combined = np.clip(combined + haze_alpha[..., np.newaxis] * haze_color.reshape(1, 1, 3), 0, 255)
 
         # ── Atmospheric depth tint ──
@@ -230,7 +214,7 @@ class EffectsCanopyMixin:
 
             # ── RIM LIGHT — light source direction wraps around person ──
             # Compute signed distance from light direction through person center
-            rim_angle = np.arct2(src_y - cy_p, src_x - cx_p)
+            rim_angle = np.arctan2(src_y - cy_p, src_x - cx_p)
             rim_dir_x = np.cos(rim_angle)
             rim_dir_y = np.sin(rim_angle)
 
@@ -241,37 +225,26 @@ class EffectsCanopyMixin:
             rim_lit = np.clip(rim_sdf, 0, 1)
             rim_shadow = np.clip(-rim_sdf, 0, 1)
 
-            # Inner edge rim — warm light on the lit side of the silhouette
-            rim_inner = rim_lit * person_edges * 1.5
-            rim_inner = np.clip(rim_inner, 0, 1)
-            rim_color = np.array([min(255, warm_r + 10), min(255, warm_g + 5), warm_b], dtype=np.float32)
-            combined += rim_inner[..., np.newaxis] * rim_color.reshape(1, 1, 3) * 0.3 * ray_intensity * flicker
-
-            # Outer edge rim — soft golden glow on lit side outline
-            outer_edges = cv2.dilate(pm_u8, np.ones((7, 7), np.uint8), iterations=1)
-            outer_edges = cv2.GaussianBlur(outer_edges, (9, 9), 0).astype(np.float32) / 255.0
-            outer_edges *= (1.0 - pm)
-            rim_outer = outer_edges * rim_lit * 1.2
+            # Broad, soft light wrap on the side facing the source. Using the
+            # blurred dilated mask (not Canny edges) avoids drawing a visible
+            # outline/cutout around the person.
+            light_side = np.clip(0.5 + rim_dot / max(diag * 0.45, 1.0), 0, 1)
+            halo = outer_glow * light_side * (1.0 - pm)
             gold_rim = np.array([1.0, 0.82, 0.0], dtype=np.float32)
-            combined += rim_outer[..., np.newaxis] * gold_rim.reshape(1, 1, 3) * 80.0 * ray_intensity * flicker * bg_mask
-
-            # Subtle shadow-side darkening for depth
-            shadow_depth = rim_shadow * pm * 0.15 * ray_intensity
-            combined *= (1.0 - shadow_depth[..., np.newaxis])
+            combined += halo[..., np.newaxis] * gold_rim.reshape(1, 1, 3) * 16.0 * ray_intensity * flicker * bg_mask
 
             # ── BEHIND MODE — light emanates from borders of the person ──
             if is_behind:
-                # Soft backlit rim along the silhouette edge
-                backlit_rim = person_edges * 1.8
-                backlit_rim = np.clip(backlit_rim, 0, 1)
+                # Soft backlit halo (no hard silhouette edge)
+                backlit_rim = outer_glow * (1.0 - pm)
                 backlight_color = np.array([min(255, warm_r + 15), min(255, warm_g + 8), min(255, warm_b + 3)], dtype=np.float32)
-                combined += backlit_rim[..., np.newaxis] * backlight_color.reshape(1, 1, 3) * 0.5 * ray_intensity * flicker
+                combined += backlit_rim[..., np.newaxis] * backlight_color.reshape(1, 1, 3) * 12.0 * ray_intensity * flicker
 
                 # Wider soft glow around the silhouette
                 wide_glow = cv2.dilate(pm_u8, np.ones((15, 15), np.uint8), iterations=1)
                 wide_glow = cv2.GaussianBlur(wide_glow, (25, 25), 0).astype(np.float32) / 255.0
                 wide_glow *= (1.0 - pm)
-                combined += wide_glow[..., np.newaxis] * gold_rim.reshape(1, 1, 3) * 60.0 * ray_intensity * flicker * bg_mask
+                combined += wide_glow[..., np.newaxis] * gold_rim.reshape(1, 1, 3) * 18.0 * ray_intensity * flicker * bg_mask
 
                 # Soft rays emanating outward from silhouette
                 Y_p, X_p = np.mgrid[:h, :w].astype(np.float32)
@@ -293,7 +266,7 @@ class EffectsCanopyMixin:
                     outside_mask = (1.0 - pm)
                     edge_rays += (falloff_j * fade_j * outside_mask)[..., np.newaxis] * ray_color.reshape(1, 1, 3)
 
-                combined += edge_rays * 20.0 * ray_intensity * flicker
+                combined += edge_rays * 7.0 * ray_intensity * flicker
 
                 # Soft bloom behind the person
                 bloom_y = max(0, cy_p - int(h * 0.1))
@@ -304,7 +277,7 @@ class EffectsCanopyMixin:
                 bloom_mask = np.clip(1.0 - bloom_dist / bloom_r, 0, 1) ** 2.0
                 bloom_mask *= outside_mask
                 bloom_color = np.array([min(255, warm_r + 5), min(255, warm_g + 3), warm_b], dtype=np.float32)
-                combined += bloom_mask[..., np.newaxis] * bloom_color.reshape(1, 1, 3) * 15.0 * ray_intensity * flicker
+                combined += bloom_mask[..., np.newaxis] * bloom_color.reshape(1, 1, 3) * 6.0 * ray_intensity * flicker
 
         return np.clip(combined, 0, 255).astype(np.uint8)
 
