@@ -7,7 +7,11 @@ import numpy as np
 
 from videomerger.gui.core import CoreMixin
 from videomerger.gui.export import ExportMixin
-from videomerger.gui.masks import MasksMixin
+from videomerger.gui.masks import (
+    MasksMixin,
+    _tracking_bbox_iou,
+    _tracking_mask_iou,
+)
 from videomerger.gui.media import MediaMixin
 from videomerger.gui.playback import PlaybackMixin
 
@@ -20,45 +24,20 @@ def test_classify_media_path_routes_audio_and_visual_files():
     assert classify(None, "notes.txt") is None
 
 
-def test_warp_person_mask_follows_destination_bbox():
-    mask = np.zeros((100, 100), dtype=np.float32)
-    mask[20:60, 30:50] = 1.0
+def test_tracking_iou_helpers_are_symmetric_and_bounded():
+    a = np.zeros((20, 20), dtype=np.float32)
+    a[2:10, 2:10] = 1.0
+    b = a.copy()
 
-    warped = MasksMixin._warp_person_mask_to_bbox(
-        None, mask, (30, 20, 20, 40), (50, 10, 20, 40), 100, 100)
-
-    assert warped is not None
-    assert warped.shape == (100, 100)
-    assert warped[10:50, 50:70].min() > 0.9
-    assert warped[:9, :].max() == 0
-    assert warped[:, :49].max() == 0
+    assert _tracking_mask_iou(a, b, (20, 20)) == 1.0
+    assert _tracking_bbox_iou((0, 0, 10, 10), (0, 0, 10, 10)) == 1.0
+    assert _tracking_bbox_iou((0, 0, 10, 10), (50, 50, 10, 10)) == 0.0
 
 
-def test_tracked_center_rescales_keyframes_to_current_resolution():
-    item = {
-        "effect_tracking_keyframes": {
-            "0": {
-                "center": (20.0, 20.0), "bbox": (10.0, 10.0, 20.0, 20.0),
-                "ref_w": 100, "ref_h": 100,
-            },
-            "30": {
-                "center": (40.0, 40.0), "bbox": (20.0, 20.0, 40.0, 40.0),
-                "ref_w": 200, "ref_h": 200,
-            },
-        }
-    }
-
-    center, bbox = MasksMixin._get_tracked_center_for_frame(
-        None, item, 30, cur_w=100, cur_h=100)
-
-    assert center == (20, 20)
-    assert bbox == (10, 10, 20, 20)
-
-    center, bbox = MasksMixin._get_tracked_center_for_frame(
-        None, item, 0, cur_w=100, cur_h=100)
-
-    assert center == (20, 20)
-    assert bbox == (10, 10, 20, 20)
+def test_tracking_fps_uses_clip_fps():
+    fake = types.SimpleNamespace(_get_clip_fps=lambda item: 24.0)
+    assert MasksMixin._get_tracking_fps(fake, {"fps": 24}) == 24.0
+    assert MasksMixin._get_tracking_fps(types.SimpleNamespace(), {}) == 30.0
 
 
 def test_preview_cache_key_changes_with_clip_transform():

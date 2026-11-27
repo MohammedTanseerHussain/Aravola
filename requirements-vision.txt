@@ -2,3 +2,12 @@
 # ultralytics pulls in torch; install the CPU wheel if you do not need CUDA.
 -r requirements.txt
 ultralytics>=8.0
+
+# Complete gold-outline subsystem (SAM 2.1 masks + OSNet identity re-id).
+# Install with --no-build-isolation: both packages build from source and the
+# isolated build env otherwise misses numpy/Cython already in the venv.
+Cython
+gdown
+tensorboard
+git+https://github.com/facebookresearch/segment-anything-2.git
+git+https://github.com/KaiyangZhou/deep-person-reid.git

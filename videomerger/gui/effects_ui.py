@@ -32,6 +32,7 @@ class EffectsUIMixin:
 
         tk.Label(f, text="EFFECT STYLE", bg=C["panel"], fg=C["text_dim"], font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(8, 2))
         var_names = list(self.EFFECT_VARIATIONS.values())
+        # PATCH44_CINEMATIC_AURA
         var_keys = list(self.EFFECT_VARIATIONS.keys())
         var_keys += ['Classic Gold', 'Royal Cinematic', 'Divine Angel', 'Celestial Energy', 'Golden Inferno']
         self._variation_combo = ttk.Combobox(f, textvariable=self._effect_variation,
@@ -906,14 +907,10 @@ Select a person using the Click/Auto-Detect buttons above, then enable this effe
 
     def _update_variation_desc(self):
         var = self._effect_variation.get()
-        p44_descriptions = {
-            'Classic Gold': 'Original Patch 43 golden aura.',
-            'Royal Cinematic': 'Elegant gold rim and controlled cinematic bloom.',
-            'Divine Angel': 'Soft white-gold heavenly illumination.',
-            'Celestial Energy': 'Flowing golden highlights and subtle sparks.',
-            'Golden Inferno': 'Dramatic amber and orange energy.',
-        }
-        desc = p44_descriptions.get(var, self._VARIATION_DESCRIPTIONS.get(var, ''))
+        p44_descriptions = {'Classic Gold': 'Original Patch 43 golden aura.', 'Royal Cinematic': 'Elegant gold rim and controlled cinematic bloom.', 'Divine Angel': 'Soft white-gold heavenly illumination.', 'Celestial Energy': 'Flowing golden highlights and subtle sparks.', 'Golden Inferno': 'Dramatic amber and orange energy.'}
+        desc = p44_descriptions.get(
+            var, self._VARIATION_DESCRIPTIONS.get(var, '')
+        )
         try:
             self._variation_desc_label.config(text=desc)
         except Exception:

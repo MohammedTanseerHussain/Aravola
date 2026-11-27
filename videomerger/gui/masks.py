@@ -1,9 +1,12 @@
+
 """Person mask extraction, refinement and keyframe handling.
 
 Split mechanically from the legacy desktop application.  See
 ``videomerger.gui.runtime`` for shared imports and lazy MoviePy/Pygame setup.
 """
 from __future__ import annotations
+
+import copy
 
 from .runtime import *  # noqa: F401,F403
 from .runtime import (
@@ -17,432 +20,1328 @@ from .runtime import (
 )
 
 
+def _tracking_mask_iou(a, b, frame_shape, threshold=0.30):
+    """IoU between two soft instance masks after safe frame-size alignment."""
+    if a is None or b is None:
+        return 0.0
+    try:
+        h, w = int(frame_shape[0]), int(frame_shape[1])
+        aa = np.asarray(a, dtype=np.float32)
+        bb = np.asarray(b, dtype=np.float32)
+        if aa.ndim != 2 or bb.ndim != 2 or aa.size == 0 or bb.size == 0:
+            return 0.0
+        if aa.shape != (h, w):
+            aa = cv2.resize(aa, (w, h), interpolation=cv2.INTER_LINEAR)
+        if bb.shape != (h, w):
+            bb = cv2.resize(bb, (w, h), interpolation=cv2.INTER_LINEAR)
+        aa = np.clip(np.nan_to_num(aa, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+        bb = np.clip(np.nan_to_num(bb, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+        ma, mb = aa >= float(threshold), bb >= float(threshold)
+        union = int(np.logical_or(ma, mb).sum())
+        return float(np.logical_and(ma, mb).sum()) / union if union else 0.0
+    except Exception:
+        return 0.0
+
+
+def _tracking_bbox_iou(a, b):
+    """IoU for xy, y, width, height boxes; invalid boxes safely score zero."""
+    if a is None or b is None:
+        return 0.0
+    try:
+        ax, ay, aw, ah = [float(v) for v in a]
+        bx, by, bw, bh = [float(v) for v in b]
+        if min(aw, ah, bw, bh) <= 0:
+            return 0.0
+        ix1, iy1 = max(ax, bx), max(ay, by)
+        ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        union = max(1.0, aw * ah + bw * bh - inter)
+        return float(inter / union)
+    except Exception:
+        return 0.0
+
+
 class MasksMixin:
     """Person mask extraction, refinement and keyframe handling."""
 
-    # ── Tracking cache helpers ────────────────────────────────────────────
-    def _invalidate_person_tracking(self):
-        """Drop every cached person mask / detector result.
+    def _get_tracking_fps(self, item=None):
+        """Return the source clip frame rate used by tracking keyframes."""
+        candidates = []
+        if isinstance(item, dict):
+            for key in ("fps", "source_fps", "video_fps", "frame_rate"):
+                candidates.append(item.get(key))
+            clip = item.get("clip")
+            if clip is not None:
+                candidates.append(getattr(clip, "fps", None))
+        for value in candidates:
+            try:
+                fps = float(value)
+                if np.isfinite(fps) and 1.0 <= fps <= 240.0:
+                    return fps
+            except (TypeError, ValueError):
+                pass
+        return 30.0
 
-        Called whenever the selection, correction or painted mask changes so
-        stale silhouettes from the previous state can never leak into the
-        next rendered frame."""
-        self._tracking_epoch = int(getattr(self, '_tracking_epoch', 0)) + 1
-        self._person_mask_cache = {}
-        self._yolo_track_cache = {}
-
-    def _yolo_cache_key(self, frame, item=None, t=None):
-        h, w = frame.shape[:2]
-        t_now = self.playhead_t.get() if t is None else float(t)
-        return (id(item), w, h, int(round(t_now * 30)),
-                int(getattr(self, '_tracking_epoch', 0)))
-
-    def _warp_person_mask_to_bbox(self, mask, src_bbox, dst_bbox, out_w, out_h):
-        """Move the mask content anchored to *src_bbox* onto *dst_bbox*.
-
-        The store-time silhouette is kept once and simply stretched/translated
-        with the tracked bbox, instead of regenerating a bbox/GrabCut mask on
-        every frame.  That is both far faster and far more stable: the same
-        clean silhouette follows the subject frame after frame.
-        """
-        if mask is None or src_bbox is None or dst_bbox is None:
-            return None
-        mh, mw = mask.shape[:2]
+    def _tracking_frame_index(self, item, time_seconds=None):
+        """Convert clip time to a frame index using that clip's FPS."""
+        if time_seconds is None:
+            time_seconds = self.playhead_t.get()
         try:
-            sx, sy, sw, sh = [float(v) for v in src_bbox]
-            dx, dy, dw, dh = [float(v) for v in dst_bbox]
+            seconds = max(0.0, float(time_seconds))
         except (TypeError, ValueError):
+            seconds = 0.0
+        return int(round(seconds * self._get_tracking_fps(item)))
+
+    def _tracking_effect_frame_index(self, item, local_time=None):
+        """Return the source-frame index for an effect's clip-local time.
+
+        Gold-outline rendering receives ``local_time`` (time from the start
+        of the clip), while click anchoring receives a timeline timestamp.
+        Passing clip-local time into ``_tracking_frame_index`` incorrectly
+        subtracts ``tl_start`` a second time for clips placed later on the
+        timeline. Keep the two time domains explicit here.
+        """
+        if local_time is None:
+            return self._tracking_frame_index(item, None)
+        if not isinstance(item, dict) or item.get("type") == "image":
+            return 0
+        try:
+            local_time = max(0.0, float(local_time))
+        except (TypeError, ValueError):
+            local_time = 0.0
+        try:
+            clip_start = max(0.0, float(item.get("clip_start", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            clip_start = 0.0
+
+        highlight = item.get("_highlight_effect")
+        if highlight == "reverse":
+            try:
+                duration = max(0.0, float(self._item_duration(item)))
+            except Exception:
+                duration = 0.0
+            source_time = clip_start + max(0.0, duration - local_time)
+        elif highlight == "slowmo_zoom":
+            try:
+                speed = max(0.1, float(item.get("speed", 0.3)))
+            except (TypeError, ValueError):
+                speed = 0.3
+            source_time = clip_start + local_time * speed
+        else:
+            try:
+                speed = max(0.01, float(item.get("speed", 1.0)))
+            except (TypeError, ValueError):
+                speed = 1.0
+            source_time = clip_start + local_time * speed
+
+        return max(0, int(round(source_time * self._get_tracking_fps(item))))
+
+    def _propagate_selected_mask_optical_flow(self, frame, item, t=None):
+        """Propagate the click-time silhouette over a short sequential gap.
+
+        DIS optical flow is preferred because it is more robust than the old
+        half-resolution Farneback-only path for articulated bodies and camera
+        motion. A forward/backward consistency test rejects unreliable warps.
+        The propagated mask is a continuity cue and a short-lived fallback;
+        detector masks still correct accumulated flow drift whenever identity
+        can be verified.
+        """
+        if frame is None or frame.size == 0:
+            return None, False
+        try:
+            current_idx = self._tracking_effect_frame_index(item, t)
+            previous_idx = item.get("effect_flow_frame_idx")
+            previous_gray = item.get("effect_flow_prev_gray")
+            previous_mask = item.get("effect_flow_prev_mask")
+            if previous_idx is None or previous_gray is None or previous_mask is None:
+                return None, False
+
+            delta = int(current_idx) - int(previous_idx)
+            if delta == 0:
+                cached = item.get("effect_flow_last_mask")
+                if cached is not None and item.get("effect_flow_last_frame_idx") == current_idx:
+                    return np.asarray(cached, dtype=np.float32).copy(), True
+                return None, False
+            # Preview rendering is intentionally throttled and the editor may
+            # request only one frame every 13-17 source frames. A 0.25 s limit
+            # rejected those normal preview intervals, so flow was almost never
+            # available precisely when the subject moved fastest. Allow a
+            # bounded 0.65 s interval; forward/backward consistency, mask area,
+            # and the later appearance/identity gate still decide whether this
+            # propagated mask is trusted.
+            try:
+                fps = float(self._get_tracking_fps(item))
+            except Exception:
+                fps = 30.0
+            if not np.isfinite(fps) or fps < 1.0 or fps > 240.0:
+                fps = 30.0
+            max_flow_gap = max(8, int(round(fps * 0.65)))
+            if delta < 1 or delta > max_flow_gap:
+                return None, False
+
+            h, w = frame.shape[:2]
+            if previous_gray.shape[:2] != (h, w) or previous_mask.shape[:2] != (h, w):
+                return None, False
+
+            current_gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+            small_w, small_h = max(96, w // 2), max(64, h // 2)
+            prev_small = cv2.resize(previous_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            curr_small = cv2.resize(current_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+
+            # DIS is substantially more stable on articulated motion than
+            # Farneback at this preview resolution. Keep a safe fallback for
+            # OpenCV builds without DIS support.
+            try:
+                dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+                dis.setUseSpatialPropagation(True)
+                forward_small = dis.calc(prev_small, curr_small, None)
+                reverse_small = dis.calc(curr_small, prev_small, None)
+            except Exception:
+                params = dict(
+                    pyr_scale=0.5, levels=4, winsize=25,
+                    iterations=4, poly_n=7, poly_sigma=1.5, flags=0
+                )
+                forward_small = cv2.calcOpticalFlowFarneback(
+                    prev_small, curr_small, None, **params
+                )
+                reverse_small = cv2.calcOpticalFlowFarneback(
+                    curr_small, prev_small, None, **params
+                )
+
+            forward = cv2.resize(forward_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            reverse = cv2.resize(reverse_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            sx, sy = w / float(small_w), h / float(small_h)
+            forward[..., 0] *= sx
+            forward[..., 1] *= sy
+            reverse[..., 0] *= sx
+            reverse[..., 1] *= sy
+
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            warped = cv2.remap(
+                np.asarray(previous_mask, dtype=np.float32),
+                xx + reverse[..., 0],
+                yy + reverse[..., 1],
+                interpolation=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            warped = np.clip(np.nan_to_num(warped, nan=0.0), 0.0, 1.0)
+
+            old_area = int((np.asarray(previous_mask) > 0.35).sum())
+            new_area = int((warped > 0.35).sum())
+            if old_area < 80 or new_area < 60:
+                return None, False
+            area_ratio = new_area / float(max(1, old_area))
+            if area_ratio < 0.28 or area_ratio > 3.0:
+                return None, False
+
+            ys, xs = np.where(np.asarray(previous_mask) > 0.55)
+            if len(xs) < 30:
+                return None, False
+            if len(xs) > 700:
+                sample = np.linspace(0, len(xs) - 1, 700).astype(int)
+                xs, ys = xs[sample], ys[sample]
+
+            fx, fy = forward[ys, xs, 0], forward[ys, xs, 1]
+            nx = np.clip(np.rint(xs + fx).astype(int), 0, w - 1)
+            ny = np.clip(np.rint(ys + fy).astype(int), 0, h - 1)
+            fb_error = np.sqrt(
+                (fx + reverse[ny, nx, 0]) ** 2
+                + (fy + reverse[ny, nx, 1]) ** 2
+            )
+            fb_limit = max(3.0, 0.018 * max(h, w))
+            if float(np.mean(fb_error < fb_limit)) < 0.32:
+                return None, False
+
+            warped = cv2.GaussianBlur(warped, (3, 3), 0)
+            ys2, xs2 = np.where(warped > 0.35)
+            if len(xs2) < 60:
+                return None, False
+
+            item["effect_flow_last_mask"] = warped.copy()
+            item["effect_flow_last_frame_idx"] = current_idx
+            item["effect_flow_bbox"] = (
+                int(xs2.min()), int(ys2.min()),
+                int(xs2.max() - xs2.min() + 1),
+                int(ys2.max() - ys2.min() + 1),
+            )
+            item["effect_flow_center"] = (
+                float(np.mean(ys2)), float(np.mean(xs2))
+            )
+            return warped, True
+        except Exception as exc:
+            print(f"[MASK-FLOW] propagation skipped: {exc}")
+            return None, False
+
+    def _commit_flow_only_mask(self, frame, item, flow_mask, frame_idx):
+        """Advance a verified short-gap optical-flow mask during detector misses.
+
+        This is used only for a short run of missed/ambiguous detections.
+        Forward/backward flow consistency and mask-area checks have already
+        passed in _propagate_selected_mask_optical_flow. The bounded hold avoids
+        letting optical flow become an unbounded identity tracker.
+        """
+        if flow_mask is None:
             return None
-        if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
+        try:
+            held_frame_idx = item.get("effect_flow_only_last_frame_idx")
+            if held_frame_idx is not None and int(held_frame_idx) == int(frame_idx):
+                cached = item.get("effect_flow_last_mask")
+                if cached is not None:
+                    return np.asarray(cached, dtype=np.float32).copy()
+
+            h, w = frame.shape[:2]
+            mask = np.asarray(flow_mask, dtype=np.float32)
+            if mask.shape[:2] != (h, w):
+                mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+            mask = np.clip(np.nan_to_num(mask, nan=0.0), 0.0, 1.0)
+            binary = mask >= 0.30
+            ys, xs = np.where(binary)
+            if len(xs) < 50:
+                return None
+
+            misses = min(int(item.get("effect_track_miss_streak", 0)) + 1, 20)
+            if misses > 8:
+                return None
+
+            item["effect_track_miss_streak"] = misses
+            item["effect_flow_prev_gray"] = cv2.cvtColor(
+                frame, cv2.COLOR_RGB2GRAY
+            )
+            item["effect_flow_prev_mask"] = mask.copy()
+            item["effect_flow_frame_idx"] = int(frame_idx)
+            item["effect_flow_last_mask"] = mask.copy()
+            item["effect_flow_last_frame_idx"] = int(frame_idx)
+            item["effect_flow_only_last_frame_idx"] = int(frame_idx)
+            item["effect_flow_bbox"] = (
+                int(xs.min()), int(ys.min()),
+                int(xs.max() - xs.min() + 1),
+                int(ys.max() - ys.min() + 1),
+            )
+            item["effect_flow_center"] = (
+                float(np.mean(ys)), float(np.mean(xs))
+            )
+            print(
+                f"[MASK-TRACK] short flow-only hold ({misses}/8) "
+                "while detector reacquires selected person"
+            )
+            return mask
+        except Exception as exc:
+            print(f"[MASK-FLOW] flow-only hold skipped: {exc}")
             return None
-        out_w, out_h = int(round(out_w)), int(round(out_h))
-        if out_w < 1 or out_h < 1:
-            return None
-        # Clip the source rectangle to the mask and remember which relative
-        # part of the source bbox survived, so a bbox hanging off the frame
-        # edge still maps to the correct destination portion.
-        x0 = max(0, int(round(sx)))
-        y0 = max(0, int(round(sy)))
-        x1 = min(mw, int(round(sx + sw)))
-        y1 = min(mh, int(round(sy + sh)))
-        if x1 - x0 < 1 or y1 - y0 < 1:
-            return None
-        crop = mask[y0:y1, x0:x1]
-        rel_x0 = (x0 - sx) / sw
-        rel_x1 = (x1 - sx) / sw
-        rel_y0 = (y0 - sy) / sh
-        rel_y1 = (y1 - sy) / sh
-        tgt_w = max(1, int(round(dw * (rel_x1 - rel_x0))))
-        tgt_h = max(1, int(round(dh * (rel_y1 - rel_y0))))
-        resized = cv2.resize(crop, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR)
-        out = np.zeros((out_h, out_w), dtype=np.float32)
-        px = int(round(dx + rel_x0 * dw))
-        py = int(round(dy + rel_y0 * dh))
-        ox0, oy0 = max(0, px), max(0, py)
-        ox1, oy1 = min(out_w, px + tgt_w), min(out_h, py + tgt_h)
-        if ox1 <= ox0 or oy1 <= oy0:
-            return None
-        out[oy0:oy1, ox0:ox1] = resized[(oy0 - py):(oy1 - py), (ox0 - px):(ox1 - px)]
-        return out
-
-    def _mask_from_tracked_bbox(self, item, frame, bbox):
-        """Return the stored silhouette warped onto *bbox* (or a fresh
-        GrabCut mask when no silhouette has been stored yet)."""
-        h, w = frame.shape[:2]
-        template = item.get('effect_person_mask_template')
-        template_bbox = item.get('effect_person_mask_template_bbox')
-        if (template is not None and template_bbox is not None
-                and template.size and float(template.max()) > 0):
-            warped = self._warp_person_mask_to_bbox(template, template_bbox, bbox, w, h)
-            if warped is not None and float(warped.max()) > 0:
-                # Keep the canonical silhouette untouched: always warp from
-                # the clean selection-time mask so repeated frames don't
-                # compound resampling blur/drift.
-                return warped
-        return self._make_person_bbox_mask(frame, bbox)
-
-    def _set_person_mask_template(self, item, mask, bbox, ref_wh=None):
-        """Store the selection-time silhouette plus the bbox it belongs to."""
-        if mask is None or bbox is None:
-            return
-        mask = np.clip(np.asarray(mask, dtype=np.float32), 0.0, 1.0)
-        item['effect_person_mask_template'] = mask
-        item['effect_person_mask_template_bbox'] = tuple(float(v) for v in bbox)
-        item['effect_person_mask_template_ref_wh'] = (
-            tuple(ref_wh) if ref_wh else (mask.shape[1], mask.shape[0])
-        )
-
-    def _rebase_person_mask_edits(self, item, new_bbox, reset=False):
-        """Re-anchor painted strokes to a new tracked bbox.
-
-        *reset* throws the edits away (used when a different object is
-        selected); otherwise the existing strokes are warped from their old
-        anchor to the new one so they keep following the subject."""
-        if new_bbox is None:
-            return
-        if reset:
-            item['effect_mask_painting'] = None
-            item['effect_drawn_mask'] = None
-            item['effect_mask_user_edited'] = False
-            item['effect_mask_paint_ref_bbox'] = None
-            self._invalidate_person_tracking()
-            return
-        old_bbox = item.get('effect_mask_paint_ref_bbox')
-        painting = item.get('effect_mask_painting')
-        drawn = item.get('effect_drawn_mask')
-        if painting is not None and old_bbox is not None:
-            ph, pw = painting.shape[:2]
-            warped = self._warp_person_mask_to_bbox(painting, old_bbox, new_bbox, pw, ph)
-            if warped is not None:
-                item['effect_mask_painting'] = warped
-        if drawn is not None and old_bbox is not None:
-            dh_, dw_ = drawn.shape[:2]
-            warped = self._warp_person_mask_to_bbox(drawn, old_bbox, new_bbox, dw_, dh_)
-            if warped is not None:
-                item['effect_drawn_mask'] = warped
-        item['effect_mask_paint_ref_bbox'] = tuple(float(v) for v in new_bbox)
-        self._invalidate_person_tracking()
-
-    def _get_person_bbox_for_item(self, frame, item, t=None):
-        """Current bbox of the tracked subject, honouring seeks."""
-        h, w = frame.shape[:2]
-        t_now = self.playhead_t.get() if t is None else float(t)
-        frame_idx = int(round(t_now * 30))
-        keyframes = item.get('effect_tracking_keyframes', {})
-        exact = keyframes.get(str(frame_idx))
-        if exact is not None and exact.get('bbox'):
-            bbox = exact['bbox']
-            rw, rh = exact.get('ref_w'), exact.get('ref_h')
-            if rw and rh and (rw != w or rh != h):
-                sx, sy = w / rw, h / rh
-                bbox = (bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy)
-            return tuple(int(round(v)) for v in bbox)
-        _, bbox = self._get_tracked_center_for_frame(
-            item, frame_idx, cur_w=w, cur_h=h)
-        if bbox is not None:
-            return tuple(int(round(v)) for v in bbox)
-        persons = self._yolo_track(
-            frame, cache_key=self._yolo_cache_key(frame, item, t_now))
-        if persons:
-            selected_id = int(item.get('effect_selected_person', -1))
-            match = next((p for p in persons if p.get('id') == selected_id), None)
-            if match is None:
-                cy_mid, cx_mid = h // 2, w // 2
-                match = min(persons, key=lambda p: (
-                    (p['center'][0] - cy_mid) ** 2 + (p['center'][1] - cx_mid) ** 2))
-            return tuple(int(v) for v in match['bbox'])
-        return None
-
-    def _get_paint_mask_for_frame(self, item, frame, t=None):
-        """Painted mask warped from its edit-time anchor to the current bbox."""
-        painting = item.get('effect_mask_painting')
-        if painting is None:
-            return None
-        h, w = frame.shape[:2]
-        ref_bbox = item.get('effect_mask_paint_ref_bbox')
-        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
-        if ref_bbox is None or cur_bbox is None:
-            if painting.shape[:2] == (h, w):
-                return painting
-            return cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
-        if tuple(int(v) for v in ref_bbox) == tuple(int(v) for v in cur_bbox) \
-                and painting.shape[:2] == (h, w):
-            return painting
-        warped = self._warp_person_mask_to_bbox(painting, ref_bbox, cur_bbox, w, h)
-        if warped is not None:
-            return warped
-        if painting.shape[:2] == (h, w):
-            return painting
-        return cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
-
-    def _get_drawn_mask_for_frame(self, item, frame, t=None):
-        drawn = item.get('effect_drawn_mask')
-        if drawn is None:
-            return None
-        h, w = frame.shape[:2]
-        ref_bbox = item.get('effect_mask_paint_ref_bbox')
-        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
-        if ref_bbox is not None and cur_bbox is not None \
-                and tuple(int(v) for v in ref_bbox) != tuple(int(v) for v in cur_bbox):
-            warped = self._warp_person_mask_to_bbox(drawn, ref_bbox, cur_bbox, w, h)
-            if warped is not None:
-                return warped
-        if drawn.shape[:2] == (h, w):
-            return drawn
-        return cv2.resize(drawn, (w, h), interpolation=cv2.INTER_LINEAR)
-
-    def _get_edited_person_mask(self, frame, item, t=None):
-        """Authoritative mask for every person-dependent effect.
-
-        Once the user paints, their strokes ARE the mask (multiplying them
-        with a slightly-off tracked mask is what made erased areas refuse to
-        disappear).  Before that, the stored silhouette is warped to the
-        current tracked bbox."""
-        if item.get('effect_mask_user_edited', False):
-            painted = self._get_paint_mask_for_frame(item, frame, t=t)
-            if painted is not None and float(painted.max()) > 0:
-                return painted
-        return self._get_selected_person_mask(frame, item, t=t)
 
     def _get_selected_person_mask(self, frame, item, t=None):
-        """Cached entry point for :meth:`_compute_selected_person_mask`."""
+        """Return a mask for the selected YOLO person without depending on a
+        persistent YOLO ID remaining stable across frames.
+
+        The original selection ID is preferred when it is still present and
+        matches the saved appearance. If YOLO loses or changes that ID, nearby
+        person detections are reacquired using the saved appearance template
+        and last confirmed position. A candidate is never accepted from
+        position alone.
+        """
+        if not item.get("effect_yolo_locked", False):
+            return self._get_selected_person_mask_legacy(frame, item, t=t)
+
         h, w = frame.shape[:2]
-        t_now = self.playhead_t.get() if t is None else float(t)
-        cache = getattr(self, '_person_mask_cache', None)
-        if cache is None:
-            cache = self._person_mask_cache = {}
-        key = (id(item), w, h, int(round(t_now * 30)),
-               int(item.get('effect_selected_person', -1)),
-               int(getattr(self, '_tracking_epoch', 0)))
-        if key in cache:
-            return cache[key]
-        mask = self._compute_selected_person_mask(frame, item, t=t_now)
-        if mask is not None:
-            if len(cache) >= 8:
-                cache.clear()
-            cache[key] = mask
+        empty_mask = np.zeros((h, w), dtype=np.float32)
+
+        try:
+            selected_id = int(item.get("effect_selected_person", -1))
+        except (TypeError, ValueError):
+            selected_id = -1
+
+        if selected_id < 0:
+            print("[MASK-TRACK] YOLO selection is invalid; hiding outline")
+            return empty_mask
+
+        current_frame_idx = self._tracking_effect_frame_index(item, t)
+        predicted_center, predicted_bbox = self._predict_person_position(
+            item, cur_w=w, cur_h=h, frame_idx=current_frame_idx
+        )
+        anchor_predicted_center = predicted_center
+        anchor_predicted_bbox = predicted_bbox
+        template = item.get("effect_person_template")
+
+        # Use the shared forward/backward-checked flow helper. It only accepts
+        # short sequential gaps and rejects unreliable motion before the mask is
+        # allowed to influence identity matching.
+        flow_mask, flow_reliable = self._propagate_selected_mask_optical_flow(
+            frame, item, t=t
+        )
+        flow_center = flow_bbox = None
+        if flow_reliable and flow_mask is not None:
+            ys, xs = np.where(flow_mask >= 0.30)
+            if xs.size:
+                flow_bbox = (int(xs.min()), int(ys.min()), int(xs.max()-xs.min()+1), int(ys.max()-ys.min()+1))
+                flow_center = (flow_bbox[1]+flow_bbox[3]/2, flow_bbox[0]+flow_bbox[2]/2)
+            else:
+                flow_reliable = False
+        if flow_reliable and flow_center is not None and flow_bbox is not None:
+            predicted_center, predicted_bbox = flow_center, flow_bbox
+
+        # Selected-person tracking must be identity-verified on every frame.
+        # Do not return a propagated mask here: optical flow follows pixels,
+        # not identities, and can carry the mask onto a nearby child during
+        # crossings. The Gold Outline cache already refreshes selected masks
+        # on every playback frame; keep this function as the identity gate.
+        current_frame_idx = self._tracking_effect_frame_index(item, t)
+
+        try:
+            detections = self._yolo_track(
+                frame, frame_idx=current_frame_idx, item=item
+            )
+            item["effect_last_detector_frame_idx"] = current_frame_idx
+        except Exception as exc:
+            print(f"[MASK-TRACK] YOLO detection failed: {exc}")
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            return empty_mask
+
+        people = [
+            person for person in detections
+            if int(person.get("class_id", 0)) == 0
+            and person.get("class_name", "person") == "person"
+            and person.get("bbox") is not None
+            and person.get("center") is not None
+        ]
+
+        # COCO class 32 is "sports ball". When a ball is held against a
+        # player's hand or torso, the person instance mask can absorb it into
+        # the silhouette. Keep ball masks as exclusion evidence, but never
+        # treat them as person-tracking candidates.
+        # Keep box-only ball detections too. Some YOLO exports return a valid
+        # class-32 box but no usable mask at this confidence/resolution.
+        sports_balls = [
+            obj for obj in detections
+            if int(obj.get("class_id", -1)) == 32
+            and obj.get("bbox") is not None
+            and float(obj.get("conf", 0.0)) >= 0.28
+        ]
+
+        # Some model builds return person boxes without usable instance masks.
+        # In that case, attempt a local MediaPipe/GrabCut segmentation for each
+        # detected person rather than either drawing a rectangle or dropping
+        # the selected subject immediately.
+        if people and not any(p.get("raw_mask") is not None for p in people):
+            for person in people:
+                try:
+                    fallback_mask = self._segment_tracked_person(
+                        frame, person["bbox"], person.get("center")
+                    )
+                    if fallback_mask is not None:
+                        person["raw_mask"] = fallback_mask
+                except Exception as exc:
+                    print(f"[MASK-TRACK] fallback segmentation skipped: {exc}")
+
+        people = [p for p in people if p.get("raw_mask") is not None]
+
+        if not people:
+            held = (
+                self._commit_flow_only_mask(
+                    frame, item, flow_mask, current_frame_idx
+                )
+                if flow_reliable else None
+            )
+            if held is not None:
+                return held
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            print("[MASK-TRACK] no person detections; hiding outline")
+            return empty_mask
+
+        # Reacquisition is ALWAYS spatially gated around the last confirmed
+        # position. Optical flow improves the position estimate, but must not
+        # disable the gate: doing so allowed a visually similar nearby person
+        # to win on appearance alone during crossings.
+        max_distance = None
+        nearby = people
+        if predicted_center is not None and predicted_bbox is not None:
+            bw, bh = float(predicted_bbox[2]), float(predicted_bbox[3])
+            ref_diag = float((bw * bw + bh * bh) ** 0.5)
+            misses = min(int(item.get("effect_track_miss_streak", 0)), 5)
+            expansion = 1.0 + 0.08 * misses
+
+            # The preview commonly advances 13-17 source frames between
+            # tracking evaluations. Scale the no-flow retrieval radius by the
+            # actual gap since the last identity-confirmed frame; a fixed
+            # 0.18-frame gate was rejecting the selected runner even when its
+            # immutable appearance score was ~0.95. This only broadens which
+            # detections are considered. The strict appearance threshold,
+            # runner-up margin, and identity checks below still decide whether
+            # a mask can be emitted.
+            last_match_idx = item.get("effect_last_match_frame_idx")
+            try:
+                frames_since_match = max(
+                    1, int(current_frame_idx) - int(last_match_idx)
+                ) if last_match_idx is not None else 1
+            except (TypeError, ValueError):
+                frames_since_match = 1
+            gap_scale = 1.0 + min(
+                0.055 * max(0, frames_since_match - 1), 0.90
+            )
+
+            if flow_reliable:
+                base_radius = max(ref_diag * 0.95, max(h, w) * 0.045)
+                hard_cap = max(h, w) * 0.22
+                max_distance = min(base_radius * expansion, hard_cap)
+                search_distance = max_distance
+            else:
+                base_radius = max(ref_diag * 1.20, max(h, w) * 0.060)
+                hard_cap = max(h, w) * 0.34
+                max_distance = min(
+                    base_radius * expansion * gap_scale, hard_cap
+                )
+                # Candidate retrieval may be broad after a skipped preview
+                # interval, but identity verification remains strict.
+                search_distance = min(
+                    max_distance * 2.25, max(h, w) * 0.48
+                )
+
+            nearby = []
+            distances = []
+            flow_gate_diagnostics = []
+            for person in people:
+                cy, cx = person["center"]
+                distance = (
+                    (cx - predicted_center[1]) ** 2
+                    + (cy - predicted_center[0]) ** 2
+                ) ** 0.5
+                distances.append((distance, person))
+
+                # A fast-moving or articulated subject can have a stale box
+                # centre even when its propagated silhouette still overlaps
+                # the correct detector instance almost perfectly. Do not let
+                # the centre-distance gate discard that strong pixel evidence.
+                flow_mask_iou = (
+                    _tracking_mask_iou(
+                        person.get("raw_mask"), flow_mask, (h, w), threshold=0.30
+                    )
+                    if flow_reliable and flow_mask is not None else 0.0
+                )
+                flow_box_iou = (
+                    _tracking_bbox_iou(person.get("bbox"), flow_bbox)
+                    if flow_reliable and flow_bbox is not None else 0.0
+                )
+                flow_overlap = max(flow_mask_iou, 0.80 * flow_box_iou)
+                flow_gate_diagnostics.append((flow_overlap, person))
+
+                if (
+                    distance <= search_distance
+                    or (flow_reliable and flow_mask_iou >= 0.025)
+                    or (flow_reliable and flow_box_iou >= 0.075)
+                ):
+                    nearby.append(person)
+
+            # Keep a diagnostic that distinguishes a true detector miss from
+            # a candidate rejected only because its centre moved farther than
+            # the predicted box while its segmentation still overlaps flow.
+            if not nearby and distances:
+                closest_distance, closest_person = min(
+                    distances, key=lambda entry: entry[0]
+                )
+                best_flow_overlap, best_flow_person = max(
+                    flow_gate_diagnostics, key=lambda entry: entry[0]
+                )
+                print(
+                    "[MASK-TRACK] spatial gate rejected all detections; "
+                    f"limit={max_distance:.1f}px, "
+                    f"search_limit={search_distance:.1f}px, "
+                    f"closest={closest_distance:.1f}px, "
+                    f"closest_id={closest_person.get('id')}, "
+                    f"best_flow_overlap={best_flow_overlap:.3f}, "
+                    f"best_flow_id={best_flow_person.get('id')}, "
+                    f"misses={misses}, flow={flow_reliable}"
+                )
+
+        if not nearby:
+            held = (
+                self._commit_flow_only_mask(
+                    frame, item, flow_mask, current_frame_idx
+                )
+                if flow_reliable else None
+            )
+            if held is not None:
+                return held
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            print(
+                f"[MASK-TRACK] no person near last position "
+                f"(limit={max_distance:.1f}px); hiding outline"
+                if max_distance is not None
+                else "[MASK-TRACK] no eligible person; hiding outline"
+            )
+            return empty_mask
+
+        # Keep an immutable appearance reference from the exact frame the
+        # user clicked. The rolling tracking template may adapt over time, but
+        # it must never become the sole identity reference: otherwise one
+        # early false match can permanently teach the tracker the wrong person.
+        identity_template = item.get("effect_identity_template")
+        if identity_template is None and template is not None:
+            try:
+                identity_template = copy.deepcopy(template)
+                item["effect_identity_template"] = identity_template
+            except Exception:
+                identity_template = template
+
+        if identity_template is None:
+            # No appearance reference means we cannot safely distinguish
+            # people who are close together. Do not guess from a YOLO ID.
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            print("[MASK-TRACK] no saved identity template; hiding outline")
+            return empty_mask
+
+        # YOLO IDs are temporary labels. Rank candidates using immutable
+        # appearance plus overlap with the previous selected mask propagated
+        # by optical flow. The detector ID is only a tiny tie-breaker.
+        scored = []
+
+        def _mask_iou(a, b, threshold=0.30):
+            return _tracking_mask_iou(a, b, (h, w), threshold=threshold)
+
+        def _bbox_iou(a, b):
+            return _tracking_bbox_iou(a, b)
+
+        # Dense flow can be numerically valid but semantically wrong after a
+        # camera cut, fast motion or a seek. If no nearby detector instance has
+        # even a small overlap with the propagated silhouette, disable flow as
+        # a hard gate and fall back to appearance + local-template continuity.
+        if flow_reliable and flow_mask is not None and nearby:
+            probe_overlaps = []
+            for candidate in nearby:
+                mo = _mask_iou(candidate.get("raw_mask"), flow_mask)
+                bo = _bbox_iou(candidate.get("bbox"), flow_bbox)
+                probe_overlaps.append(max(mo, 0.80 * bo))
+            if not probe_overlaps or max(probe_overlaps) < 0.012:
+                print(
+                    "[MASK-TRACK] flow cue rejected as stale "
+                    "(no candidate overlap); using appearance/context fallback"
+                )
+                flow_reliable = False
+                flow_mask = None
+                flow_bbox = None
+
+        # The click-time identity template is immutable for the entire track.
+        # Do not blend in a rolling template: it can absorb a nearby person.
+        rolling_template = None
+        use_rolling_template = False
+
+        # Track the click-time/last-confirmed grayscale patch locally. Unlike
+        # detector IDs, this cue is tied to actual image content and helps when
+        # several nearby people have similar clothes.
+        local_track_center = None
+        local_track_score = 0.0
+        try:
+            patch = item.get("effect_track_template_patch")
+            inner = item.get("effect_track_template_inner_offset")
+            if (
+                patch is not None and inner is not None
+                and predicted_center is not None
+                and len(inner) >= 4
+            ):
+                px, py, pbw, pbh = [float(v) for v in inner]
+                ph, pw = patch.shape[:2]
+                search_center = (
+                    float(predicted_center[1]) + pw * 0.5 - (px + pbw * 0.5),
+                    float(predicted_center[0]) + ph * 0.5 - (py + pbh * 0.5),
+                )
+                hit = self._template_track_local(
+                    frame, patch, search_center,
+                    search_radius=max(12, int(max_distance or max(h, w) * 0.08)),
+                    upsample=2,
+                )
+                if hit is not None:
+                    hx, hy, _, _ = hit["bbox"]
+                    local_track_center = (
+                        float(hy + py + pbh * 0.5),
+                        float(hx + px + pbw * 0.5),
+                    )
+                    local_track_score = float(np.clip((hit["score"] + 1.0) * 0.5, 0.0, 1.0))
+        except Exception as exc:
+            print(f"[MASK-TRACK] local context cue skipped: {exc}")
+
+        for person in people:
+            # Score every detected person. Candidates outside the motion gate
+            # remain competitors, preventing a lone wrong nearby detection from
+            # being accepted merely because the true subject was missed.
+            idx, identity_score = self._match_person_to_template(
+                frame, [person], identity_template,
+                last_center=None,
+                face_buffer=[],
+                max_spatial_dist=max_distance,
+            )
+            if idx != 0 or not np.isfinite(identity_score):
+                continue
+
+            appearance = float(identity_score)
+
+            # In clips with several people wearing the same clothes, appearance
+            # alone is weak. A candidate whose *instance mask* overlaps the
+            # propagated click-time silhouette is stronger evidence of identity.
+            candidate_flow_iou = (
+                _mask_iou(person.get("raw_mask"), flow_mask)
+                if flow_reliable and flow_mask is not None else 0.0
+            )
+            if appearance < 0.42 and candidate_flow_iou < 0.10:
+                continue
+
+            distance = None
+            motion_score = 0.5
+            if predicted_center is not None and predicted_bbox is not None:
+                cy, cx = person["center"]
+                distance = float(((cx - predicted_center[1]) ** 2 + (cy - predicted_center[0]) ** 2) ** 0.5)
+                if max_distance is not None:
+                    motion_score = max(
+                        0.0, 1.0 - distance / max(1.0, search_distance)
+                    )
+
+            mask_overlap = _mask_iou(person.get("raw_mask"), flow_mask) if flow_reliable else 0.0
+            box_overlap = _bbox_iou(person.get("bbox"), flow_bbox) if flow_reliable else 0.0
+            continuity = max(mask_overlap, 0.80 * box_overlap)
+
+            context_score = 0.0
+            if local_track_center is not None:
+                cy, cx = person["center"]
+                local_distance = float(
+                    ((cx - local_track_center[1]) ** 2
+                     + (cy - local_track_center[0]) ** 2) ** 0.5
+                )
+                local_radius = max(1.0, float(max_distance or max(h, w) * 0.10))
+                context_score = local_track_score * max(
+                    0.0, 1.0 - local_distance / local_radius
+                )
+
+            # The motion gate is a fallback cue, not an absolute veto. A
+            # forward/backward-verified flow mask with real overlap is stronger
+            # evidence that this is the selected instance than a stale box
+            # centre, particularly when the subject changes pose or moves fast.
+            within_gate = (
+                max_distance is None
+                or distance is None
+                or distance <= search_distance
+                or (flow_reliable and mask_overlap >= 0.025)
+                or (flow_reliable and box_overlap >= 0.075)
+            )
+            if flow_reliable:
+                combined = (
+                    0.34 * float(appearance)
+                    + 0.52 * continuity
+                    + 0.09 * motion_score
+                    + 0.05 * context_score
+                )
+            else:
+                combined = (
+                    0.76 * float(appearance)
+                    + 0.14 * motion_score
+                    + 0.10 * context_score
+                )
+
+            if (
+                flow_reliable and max_distance is not None
+                and distance is not None and distance > max_distance
+                and (mask_overlap >= 0.025 or box_overlap >= 0.075)
+            ):
+                print(
+                    "[MASK-TRACK] flow-overlap rescued candidate outside centre gate "
+                    f"(id={person.get('id')}, distance={distance:.1f}px, "
+                    f"limit={max_distance:.1f}px, mask_iou={mask_overlap:.3f}, "
+                    f"box_iou={box_overlap:.3f})"
+                )
+
+            scored.append({
+                "combined": float(combined), "appearance": float(appearance),
+                "motion": motion_score, "distance": distance,
+                "mask_overlap": mask_overlap, "box_overlap": box_overlap,
+                "continuity": continuity, "within_gate": within_gate,
+                "context_score": context_score, "person": person,
+            })
+
+        scored.sort(key=lambda entry: entry["combined"], reverse=True)
+
+        # Dense flow can follow background texture or the wrong side of an
+        # occlusion. If the click-time appearance leader is clearly stronger,
+        # remains close to the last confirmed position, and has no flow overlap,
+        # treat flow as stale for this frame instead of forcing a false
+        # continuity rejection. If appearance is not decisive, retain the
+        # conservative flow gate and hide the outline.
+        if flow_reliable and len(scored) > 0:
+            appearance_leader = max(
+                scored,
+                key=lambda entry: (
+                    entry["appearance"],
+                    -(entry["distance"] if entry["distance"] is not None else 1e9),
+                ),
+            )
+            flow_leader = max(
+                scored,
+                key=lambda entry: entry["continuity"],
+            )
+            if anchor_predicted_center is not None:
+                acy, acx = anchor_predicted_center
+                lcy, lcx = appearance_leader["person"]["center"]
+                leader_distance = float(
+                    ((lcx - acx) ** 2 + (lcy - acy) ** 2) ** 0.5
+                )
+            else:
+                leader_distance = appearance_leader.get("distance")
+            gate_radius = max(1.0, float(max_distance or max(h, w) * 0.10))
+            close_to_anchor = (
+                leader_distance is not None
+                and float(leader_distance) <= gate_radius * 0.55
+            )
+            appearance_gap = (
+                appearance_leader["appearance"] - flow_leader["appearance"]
+            )
+            flow_conflicts_with_identity = (
+                appearance_leader["continuity"] < 0.012
+                and flow_leader is not appearance_leader
+                and flow_leader["continuity"] >= 0.025
+                and appearance_gap >= 0.085
+                and close_to_anchor
+            )
+            if flow_conflicts_with_identity:
+                flow_reliable = False
+                flow_mask = None
+                flow_bbox = None
+                predicted_center = anchor_predicted_center
+                predicted_bbox = anchor_predicted_bbox
+                for entry in scored:
+                    person_center = entry["person"]["center"]
+                    if predicted_center is not None:
+                        cy, cx = person_center
+                        distance = float(
+                            ((cx - predicted_center[1]) ** 2
+                             + (cy - predicted_center[0]) ** 2) ** 0.5
+                        )
+                    else:
+                        distance = None
+                    entry["distance"] = distance
+                    entry["motion"] = (
+                        max(0.0, 1.0 - distance / max(1.0, max_distance))
+                        if distance is not None and max_distance is not None
+                        else 0.5
+                    )
+                    entry["within_gate"] = (
+                        max_distance is None or distance is None
+                        or distance <= max_distance
+                    )
+                    entry["combined"] = (
+                        0.76 * entry["appearance"]
+                        + 0.14 * entry["motion"]
+                        + 0.10 * entry["context_score"]
+                    )
+                scored.sort(
+                    key=lambda entry: entry["combined"], reverse=True
+                )
+                print(
+                    "[MASK-TRACK] rejected conflicting optical-flow cue; "
+                    "using strong click-time identity + spatial continuity"
+                )
+
+        chosen = None
+        appearance_score = None
+        if scored:
+            best = scored[0]
+            runner_up_score = scored[1]["combined"] if len(scored) > 1 else -1.0
+            score_margin = best["combined"] - runner_up_score
+            if flow_reliable:
+                # When two people have similar clothing, mask-to-mask temporal
+                # overlap is more discriminative than a colour histogram. A
+                # strong overlap can therefore confirm the selected subject
+                # without an artificial runner-up margin.
+                strong_mask_continuity = best["mask_overlap"] >= 0.075
+                continuity_ok = (
+                    strong_mask_continuity
+                    or best["box_overlap"] >= 0.10
+                )
+                minimum_appearance = 0.40 if strong_mask_continuity else 0.58
+                minimum_combined = 0.48 if strong_mask_continuity else 0.56
+                minimum_margin = (
+                    0.0 if strong_mask_continuity
+                    else (0.035 if len(scored) > 1 else 0.0)
+                )
+            else:
+                # Optical flow is often unavailable during preview seeks,
+                # frame-rate conversion, dropped frames, or decoder jumps.
+                # A grayscale patch match is useful corroboration, but it is
+                # NOT guaranteed to succeed when the subject changes pose or
+                # scale. The previous gate required context_score >= 0.62
+                # unconditionally, which rejected every candidate whenever
+                # the local patch matcher returned no useful hit. That is
+                # exactly what the user's logs showed (context=0.000).
+                #
+                # Recovery is now accepted only when the immutable click-time
+                # appearance is strong, the candidate remains inside the
+                # motion gate, and it is clearly better than competing people.
+                # A good local patch match can still independently corroborate
+                # the candidate, but its absence no longer makes tracking
+                # impossible.
+                distance_value = best.get("distance")
+                gate_radius = max(
+                    1.0, float(search_distance or max_distance or max(h, w) * 0.10)
+                )
+                motion_ok = (
+                    distance_value is not None
+                    and float(distance_value) <= gate_radius
+                )
+                context_ok = best.get("context_score", 0.0) >= 0.62
+                if len(scored) > 1:
+                    continuity_ok = (
+                        context_ok
+                        or (
+                            motion_ok
+                            and best["appearance"] >= 0.80
+                            and score_margin >= 0.055
+                        )
+                    )
+                else:
+                    continuity_ok = (
+                        context_ok
+                        or (
+                            motion_ok
+                            and best["appearance"] >= 0.82
+                        )
+                    )
+                minimum_appearance = 0.80 if len(scored) > 1 else 0.82
+                minimum_combined = 0.69 if len(scored) > 1 else 0.70
+                minimum_margin = 0.055 if len(scored) > 1 else 0.0
+            if (
+                best.get("within_gate", False)
+                and best["appearance"] >= minimum_appearance
+                and best["combined"] >= minimum_combined
+                and score_margin >= minimum_margin
+                and continuity_ok
+            ):
+                chosen = best["person"]
+                appearance_score = best["appearance"]
+
+        if chosen is None:
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            if scored:
+                runner_up = (
+                    f"{scored[1]['combined']:.3f}" if len(scored) > 1 else "n/a"
+                )
+                best = scored[0]
+                print(
+                    "[MASK-TRACK] identity ambiguous; hiding outline "
+                    f"(combined={best['combined']:.3f}, "
+                    f"appearance={best['appearance']:.3f}, "
+                    f"distance={best['distance'] if best['distance'] is not None else 'n/a'}, "
+                    f"search_limit={search_distance:.1f}px, "
+                    f"runner_up={runner_up}, flow={flow_reliable}, "
+                    f"mask_iou={best['mask_overlap']:.3f}, "
+                    f"box_iou={best['box_overlap']:.3f}, "
+                    f"margin={score_margin:.3f}, "
+                    f"in_gate={best.get('within_gate', False)}, "
+                    f"context={best.get('context_score', 0.0):.3f})"
+                )
+            else:
+                print(
+                    "[MASK-TRACK] no appearance match; "
+                    "hiding outline instead of switching identities"
+                )
+            # Do not jump to a visually similar neighbour, but also do not
+            # make the outline blink off for every ambiguous frame. A
+            # forward/backward-verified warp is still the selected person's
+            # own previous silhouette, so hold it briefly while the detector
+            # reacquires the correct instance.
+            held = (
+                self._commit_flow_only_mask(
+                    frame, item, flow_mask, current_frame_idx
+                )
+                if flow_reliable and flow_mask is not None else None
+            )
+            if held is not None:
+                return held
+            return empty_mask
+
+        center = chosen["center"]
+        bbox = chosen["bbox"]
+        raw_mask = chosen.get("raw_mask")
+        if raw_mask is None:
+            item["effect_track_miss_streak"] = min(
+                int(item.get("effect_track_miss_streak", 0)) + 1, 20
+            )
+            print("[MASK-TRACK] matched person has no instance mask; hiding outline")
+            return empty_mask
+
+        # IMPORTANT: use the exact instance mask belonging to the candidate
+        # that passed identity verification. Do not call
+        # _segment_tracked_person(frame, bbox): that helper searches cached
+        # instances again using bbox overlap and can select a neighbouring
+        # person's mask when two people overlap.
+        # Keep detector-owned pixels intact; never carve another instance or
+        # a ball out of the tracking mask. Rendering has its own silhouette.
+        mask = np.array(raw_mask, dtype=np.float32, copy=True)
+        if mask.shape != (h, w):
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        mask = np.nan_to_num(mask, nan=0.0, posinf=0.0, neginf=0.0)
+        if mask.max() > 1.0:
+            mask /= 255.0
+        mask = np.clip(mask, 0.0, 1.0)
+        x, y, bw, bh = map(int, bbox)
+        x0, y0, x1, y1 = 0, 0, w, h
+
+        # Remove detached raster speckles while preserving meaningful detached
+        # limbs. A fixed six-pixel cutoff was too permissive at 960px inference
+        # size: isolated 10-40px fragments survived and became bright gold dots.
+        # The cutoff scales gently with the selected person's bbox and is capped
+        # so small hands/feet are not aggressively discarded.
+        binary = (mask[y0:y1, x0:x1] >= 0.32).astype(np.uint8)
+        if binary.size:
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                binary, connectivity=8
+            )
+            if count > 1:
+                roi = mask[y0:y1, x0:x1]
+                min_component_area = max(14, min(48, int(round(bw * bh * 0.00012))))
+                for label in range(1, count):
+                    area = int(stats[label, cv2.CC_STAT_AREA])
+                    if area < min_component_area:
+                        roi[labels == label] = 0.0
+                mask[y0:y1, x0:x1] = roi
+
+        # Preserve edge detail; a very small blur removes raster stair-steps.
+        mask = cv2.GaussianBlur(mask, (3, 3), 0)
+
+        if mask.max() <= 0.01:
+            print("[MASK-TRACK] matched person produced an empty mask")
+            return empty_mask
+
+        # Keep the original click-time ID as the selection identity. Track
+        # the most recently confirmed detector ID separately so the next
+        # frame can prefer continuity without trusting the ID by itself.
+        previous_detection_id = item.get("effect_last_yolo_detection_id")
+        current_detection_id = chosen.get("id")
+        item["effect_last_yolo_detection_id"] = current_detection_id
+        self._update_tracking_keyframe(
+            item, frame, center, bbox, match_score=appearance_score, t=t, person_mask=mask
+        )
+        item["effect_track_miss_streak"] = 0
+        item.pop("effect_flow_only_last_frame_idx", None)
+        item["effect_last_match_frame_idx"] = self._tracking_effect_frame_index(item, t)
+        try:
+            current_gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+            item["effect_flow_prev_gray"] = current_gray
+            item["effect_flow_prev_mask"] = mask.copy()
+            item["effect_flow_frame_idx"] = current_frame_idx
+            item["effect_flow_last_mask"] = mask.copy()
+            item["effect_flow_last_frame_idx"] = current_frame_idx
+            item["effect_flow_bbox"] = tuple(bbox)
+            item["effect_flow_center"] = tuple(center)
+        except Exception as exc:
+            print(f"[MASK-FLOW] could not update optical-flow anchor: {exc}")
+
+        # Log only when the confirmed detector ID changes. The previous
+        # implementation printed a reacquisition line on every frame when
+        # the click-time ID differed from the current YOLO ID, creating huge
+        # terminal output even when tracking was stable.
+        if current_detection_id != previous_detection_id:
+            if current_detection_id != selected_id:
+                print(
+                    f"[MASK-TRACK] selected person confirmed under YOLO ID "
+                    f"{current_detection_id} (original click ID {selected_id}); "
+                    f"appearance={appearance_score:.3f}"
+                )
+            else:
+                print(
+                    f"[MASK-TRACK] original YOLO ID {selected_id} confirmed; "
+                    f"appearance={appearance_score if appearance_score is not None else 'ID-only'}"
+                )
         return mask
 
-    def _compute_selected_person_mask(self, frame, item, t=None):
-        """Get a mask for the selected person across ALL frames.
-        Strategy: position-first tracking with appearance tie-breaking.
-        Position is the strongest signal — the person can't teleport."""
+    def _get_selected_person_mask_legacy(self, frame, item, t=None):
+        """Legacy position/appearance tracking for non-YOLO selections."""
+        """Return a mask only when the selected person's identity is verified.
+
+        A missed match produces an empty mask rather than transferring the
+        outline to another person.
+        """
         selected_id = int(item.get('effect_selected_person', -1))
         if selected_id < 0 and selected_id != -2:
             mask = self._get_mediapipe_mask(frame)
             if mask is not None:
                 return mask
-            return self._generate_mask_from_bbox(frame, (
-                frame.shape[1] // 4, frame.shape[0] // 4,
-                frame.shape[1] // 2, frame.shape[0] // 2))
+            h, w = frame.shape[:2]
+            return self._generate_mask_from_bbox(
+                frame, (w // 4, h // 4, w // 2, h // 2)
+            )
 
         h, w = frame.shape[:2]
         empty_mask = np.zeros((h, w), dtype=np.float32)
+        keyframes = item.get('effect_tracking_keyframes', {})
+        predicted_center, predicted_bbox = self._predict_person_position(
+            item, cur_w=w, cur_h=h
+        )
+        template = item.get('effect_person_template')
+        if t is None:
+            frame_idx = self._tracking_frame_index(item, None)
+        else:
+            frame_idx = self._tracking_effect_frame_index(item, t)
 
-        def _ready_mask(raw_mask, center, bbox):
-            m = raw_mask
-            if m.shape[:2] != (h, w):
-                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-            return self._trim_mask_overlap(m, center, bbox)
+        def ready_mask(raw_mask, center, bbox):
+            if raw_mask is None:
+                return None
+            mask = raw_mask
+            if mask.shape[:2] != (h, w):
+                mask = cv2.resize(
+                    mask, (w, h), interpolation=cv2.INTER_LINEAR
+                )
+            mask = self._trim_mask_overlap(mask, center, bbox)
+            if mask is None or mask.max() <= 0.01:
+                return None
+            return mask
 
-        predicted_center, predicted_bbox = self._predict_person_position(item, cur_w=w, cur_h=h, t=t)
-        template = item.get('effect_person_template', None)
-        has_previous_tracking = len(item.get('effect_tracking_keyframes', {})) > 0
+        def make_verified_mask(person, appearance_score):
+            if appearance_score is None or appearance_score < 0.35:
+                return None
+            center = person.get('center')
+            bbox = person.get('bbox')
+            if center is None or bbox is None:
+                return None
 
-        # ── EXACT KEYFRAME: this frame has a known-correct position ─────
-        # already stored -- either the original selection click, or a
-        # manual correction (Correct Here). Use it directly rather than
-        # re-deriving it via search.
-        t_now = t if t is not None else self.playhead_t.get()
-        frame_idx_now = int(round(t_now * 30))
-        exact_kf = item.get('effect_tracking_keyframes', {}).get(str(frame_idx_now))
-        if exact_kf is not None:
-            ex_center, ex_bbox = exact_kf.get('center'), exact_kf.get('bbox')
-            ex_ref_w, ex_ref_h = exact_kf.get('ref_w'), exact_kf.get('ref_h')
-            if ex_ref_w and ex_ref_h and (ex_ref_w != w or ex_ref_h != h):
-                sx, sy = w / ex_ref_w, h / ex_ref_h
-                ex_center = (ex_center[0] * sy, ex_center[1] * sx)
-                ex_bbox = (ex_bbox[0] * sx, ex_bbox[1] * sy, ex_bbox[2] * sx, ex_bbox[3] * sy)
+            context_score = self._verify_local_context(
+                item, frame, (center[1], center[0])
+            )
+            # A candidate is accepted only when the saved local context
+            # template can actually verify it. Missing context is not proof
+            # of identity, so fail closed instead of switching people.
+            if context_score is None or context_score < 0.25:
+                print(
+                    "[MASK-TRACK] rejected candidate: "
+                    f"appearance={appearance_score:.3f}, "
+                    f"context={context_score}"
+                )
+                return None
+
+            self._update_tracking_keyframe(
+                item, frame, center, bbox,
+                match_score=appearance_score, t=t
+            )
             item['effect_track_miss_streak'] = 0
-            item['effect_last_match_frame_idx'] = frame_idx_now
-            return self._mask_from_tracked_bbox(item, frame, ex_bbox)
 
-        # ── STAGE 1: LOCAL correlation tracking (primary) ────────────────
-        # See the note in _get_motion_track_position -- searching only a
-        # small window around the predicted position means a similarly-
-        # dressed neighbour can't be picked, and unlike YOLO-based
-        # reacquisition below, it also works in frames where YOLO itself
-        # doesn't detect anything nearby.
-        template_patch = item.get('effect_track_template_patch')
-        if template_patch is not None and predicted_center is not None:
-            # Rescale the patch (and its inner offset) if it was captured
-            # at a different resolution than this frame (e.g. preview vs.
-            # export) -- see the matching note in _get_motion_track_position.
-            inner_offset = item.get('effect_track_template_inner_offset')
-            patch_ref_w, patch_ref_h = item.get('effect_track_template_ref_wh', (None, None))
-            match_patch = template_patch
-            match_offset = inner_offset
-            if patch_ref_w and patch_ref_h and (patch_ref_w != w or patch_ref_h != h):
-                psx, psy = w / patch_ref_w, h / patch_ref_h
-                new_tw = max(3, int(template_patch.shape[1] * psx))
-                new_th = max(3, int(template_patch.shape[0] * psy))
+            raw_mask = ready_mask(
+                person.get('raw_mask'), center, bbox
+            )
+            if raw_mask is not None:
+                return raw_mask
+
+            refined = self._segment_tracked_person(frame, bbox, center)
+            if refined is not None and refined.max() > 0.01:
+                cleaned = ready_mask(refined, center, bbox)
+                if cleaned is not None:
+                    return cleaned
+                return refined
+            return self._make_person_bbox_mask(frame, bbox)
+
+        # An exact keyframe is a user-confirmed anchor for this frame.
+        exact_kf = keyframes.get(str(frame_idx))
+        if exact_kf is not None:
+            center = exact_kf.get('center')
+            bbox = exact_kf.get('bbox')
+            if center is not None and bbox is not None:
+                ref_w, ref_h = exact_kf.get('ref_w'), exact_kf.get('ref_h')
+                if ref_w and ref_h and (ref_w != w or ref_h != h):
+                    sx, sy = w / ref_w, h / ref_h
+                    center = (center[0] * sy, center[1] * sx)
+                    bbox = (
+                        bbox[0] * sx, bbox[1] * sy,
+                        bbox[2] * sx, bbox[3] * sy,
+                    )
+                item['effect_track_miss_streak'] = 0
+                item['effect_last_match_frame_idx'] = frame_idx
+                refined = self._segment_tracked_person(
+                    frame, bbox, center
+                )
+                if refined is not None and refined.max() > 0.01:
+                    cleaned = ready_mask(refined, center, bbox)
+                    if cleaned is not None:
+                        return cleaned
+                    return refined
+                return self._make_person_bbox_mask(frame, bbox)
+
+        # Stage 1: local template correlation plus mandatory context check.
+        patch = item.get('effect_track_template_patch')
+        if patch is not None and predicted_center is not None:
+            offset = item.get('effect_track_template_inner_offset')
+            ref_w, ref_h = item.get(
+                'effect_track_template_ref_wh', (None, None)
+            )
+            match_patch, match_offset = patch, offset
+
+            if ref_w and ref_h and (ref_w != w or ref_h != h):
+                sx, sy = w / ref_w, h / ref_h
                 try:
-                    match_patch = cv2.resize(template_patch, (new_tw, new_th), interpolation=cv2.INTER_LINEAR)
-                    if inner_offset:
-                        match_offset = (int(inner_offset[0] * psx), int(inner_offset[1] * psy),
-                                         int(inner_offset[2] * psx), int(inner_offset[3] * psy))
+                    match_patch = cv2.resize(
+                        patch,
+                        (
+                            max(3, int(patch.shape[1] * sx)),
+                            max(3, int(patch.shape[0] * sy)),
+                        ),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                    if offset:
+                        match_offset = (
+                            int(offset[0] * sx),
+                            int(offset[1] * sy),
+                            int(offset[2] * sx),
+                            int(offset[3] * sy),
+                        )
                 except Exception:
-                    match_patch = template_patch
+                    match_patch, match_offset = patch, offset
 
-            obj_w, obj_h = (predicted_bbox[2], predicted_bbox[3]) if predicted_bbox else (
-                (match_offset[2], match_offset[3]) if match_offset else (match_patch.shape[1], match_patch.shape[0]))
-            miss_streak = int(item.get('effect_track_miss_streak', 0))
-            widen = 1.0 + min(miss_streak, 6) * 0.35
-            search_radius = int(max(min(int(max(obj_w, obj_h) * 1.1), 80), 9) * widen)
-            pcy, pcx = predicted_center
-            local_hit = self._template_track_local(frame, match_patch, (pcx, pcy), search_radius)
-            if local_hit is not None and local_hit['score'] >= 0.42:
+            if predicted_bbox:
+                obj_w, obj_h = predicted_bbox[2:4]
+            elif match_offset:
+                obj_w, obj_h = match_offset[2:4]
+            else:
+                obj_w, obj_h = (
+                    match_patch.shape[1], match_patch.shape[0]
+                )
+
+            misses = int(item.get('effect_track_miss_streak', 0))
+            search_radius = int(
+                max(min(int(max(obj_w, obj_h) * 1.1), 80), 9)
+                * (1.0 + min(misses, 6) * 0.25)
+            )
+            local_hit = self._template_track_local(
+                frame, match_patch,
+                (predicted_center[1], predicted_center[0]),
+                search_radius,
+            )
+
+            if (
+                local_hit is not None
+                and local_hit.get('score', 0) >= 0.48
+            ):
                 px, py, pw, ph = local_hit['bbox']
                 if match_offset:
-                    ox, oy, obw, obh = match_offset
-                    bx, by, bw, bh = px + ox, py + oy, obw, obh
+                    ox, oy, bw, bh = match_offset
+                    bbox = (px + ox, py + oy, bw, bh)
                 else:
-                    bx, by, bw, bh = px, py, pw, ph
-                cy_hit, cx_hit = by + bh / 2.0, bx + bw / 2.0
-                item['effect_track_miss_streak'] = 0
-                self._update_tracking_keyframe(item, frame, (cy_hit, cx_hit), (bx, by, bw, bh), match_score=local_hit['score'], t=t)
-                return self._mask_from_tracked_bbox(item, frame, (bx, by, bw, bh))
-            else:
-                item['effect_track_miss_streak'] = min(miss_streak + 1, 6)
-        # ── STAGE 2: detector + appearance reacquisition (fallback) ──────
+                    bbox = (px, py, pw, ph)
 
-        yolo_persons = self._yolo_track(
-            frame, cache_key=self._yolo_cache_key(frame, item, t))
-        if not yolo_persons:
-            if predicted_bbox is not None:
-                warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
-                if warped is not None and float(warped.max()) > 0:
-                    return warped
-            stored = item.get('effect_person_mask_template')
-            if stored is not None and stored.size and stored.max() > 0:
-                if stored.shape[:2] != (h, w):
-                    stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
-                return stored
-            return empty_mask
+                center = (
+                    bbox[1] + bbox[3] / 2.0,
+                    bbox[0] + bbox[2] / 2.0,
+                )
+                context_score = self._verify_local_context(
+                    item, frame, (center[1], center[0])
+                )
 
-        def _reidentify_and_return(matched_person, match_score=None):
-            # VETO: re-check this candidate against the context-rich local
-            # patch before accepting it. A colour histogram alone can be
-            # fooled by a similarly-dressed neighbour; the specific
-            # surrounding grass/lines/shadows at the wrong person's
-            # position generally won't correlate well even when their
-            # jersey colour does.
-            mcy, mcx = matched_person['center']
-            verify_score = self._verify_local_context(item, frame, (mcx, mcy))
-            if verify_score is not None and verify_score < 0.25:
-                print(f"[MASK-TRACK] REJECTED candidate: context_score={verify_score:.3f} < 0.25 -- likely wrong person, keeping last known mask")
-                if predicted_bbox is not None:
-                    warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
-                    if warped is not None and float(warped.max()) > 0:
-                        return warped
-                stored = item.get('effect_person_mask_template')
-                if stored is not None and stored.size and stored.max() > 0:
-                    if stored.shape[:2] != (h, w):
-                        stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
-                    return stored
-                return empty_mask
-            self._update_tracking_keyframe(item, frame, matched_person['center'], matched_person['bbox'], match_score=match_score, t=t)
-            item['effect_track_miss_streak'] = 0
-            if matched_person.get('raw_mask') is not None:
-                ready = _ready_mask(matched_person['raw_mask'], matched_person['center'], matched_person['bbox'])
-                # Keep the clean YOLO instance silhouette as the new
-                # store-time template: from here on it is warped to the
-                # tracked bbox instead of regenerated every frame.
-                self._set_person_mask_template(
-                    item, ready, matched_person['bbox'], ref_wh=(w, h))
-                return ready
-            return self._mask_from_tracked_bbox(item, frame, matched_person['bbox'])
+                if context_score is not None and context_score >= 0.25:
+                    self._update_tracking_keyframe(
+                        item, frame, center, bbox,
+                        match_score=local_hit['score'], t=t
+                    )
+                    item['effect_track_miss_streak'] = 0
+                    refined = self._segment_tracked_person(
+                        frame, bbox, center
+                    )
+                    if refined is not None and refined.max() > 0.01:
+                        cleaned = ready_mask(refined, center, bbox)
+                        if cleaned is not None:
+                            return cleaned
+                        return refined
+                    return self._make_person_bbox_mask(frame, bbox)
 
-        # Compute distance from each candidate to predicted position
-        scored = []
-        for p in yolo_persons:
-            if predicted_center is not None:
-                pcx, pcy = predicted_center[1], predicted_center[0]
-                cx, cy = p['center'][1], p['center'][0]
-                pos_dist = ((pcx - cx) ** 2 + (pcy - cy) ** 2) ** 0.5
-            else:
-                pos_dist = 0
-            scored.append((p, pos_dist))
+                print(
+                    "[MASK-TRACK] local match rejected: "
+                    f"correlation={local_hit['score']:.3f}, "
+                    f"context={context_score}"
+                )
 
-        scored.sort(key=lambda x: x[1])
+            item['effect_track_miss_streak'] = min(misses + 1, 8)
 
-        # Tight, SIZE-AWARE tolerance -- see the note in
-        # _get_motion_track_position for why a fixed frame-fraction gate
-        # (the old 30-40%) is far too loose for crowded, small-subject
-        # scenes and lets the wrong, similarly-dressed person win.
-        max_dim = max(h, w)
-        ref_w, ref_h = (predicted_bbox[2], predicted_bbox[3]) if predicted_bbox else (None, None)
-        ref_diag = (ref_w ** 2 + ref_h ** 2) ** 0.5 if (ref_w and ref_h) else max_dim * 0.04
-        max_close_dist = min(max(ref_diag * 4.0, max_dim * 0.05), max_dim * 0.16)
-        close_candidates = [(p, d) for p, d in scored if d < max_close_dist]
+        # Stage 2: detector reacquisition. It must be close to the last
+        # confirmed position and pass appearance AND context verification.
+        if (
+            predicted_center is not None
+            and predicted_bbox is not None
+            and template is not None
+        ):
+            yolo_persons = [
+                person for person in self._yolo_track(
+                    frame, frame_idx=current_frame_idx, item=item
+                )
+                if int(person.get('class_id', 0)) == 0
+                and person.get('class_name', 'person') == 'person'
+                and person.get('center') is not None
+                and person.get('bbox') is not None
+            ]
 
-        if template is not None and len(close_candidates) >= 1:
-            face_buffer = item.get('effect_face_buffer', [])
-            best_match, best_score = self._match_person_to_template(
-                frame, [p for p, _ in close_candidates], template,
-                last_center=predicted_center, face_buffer=face_buffer,
-                max_spatial_dist=max_close_dist)
-            if best_match >= 0 and best_score > 0.15:
-                return _reidentify_and_return(close_candidates[best_match][0], best_score)
+            # When the user selected a YOLO tracking ID, reacquisition must
+            # use that exact ID. Never let appearance similarity silently
+            # substitute a nearby person with similar clothing.
+            # A BoT-SORT ID is authoritative only within the tracker session
+            # in which the click occurred. After a timeline seek/source reset,
+            # IDs are regenerated; use the immutable click-time appearance
+            # template and spatial gate instead of filtering on a stale ID.
+            selected_tracker_generation = item.get('effect_yolo_tracker_generation')
+            same_tracker_session = (
+                selected_tracker_generation is not None
+                and selected_tracker_generation
+                == getattr(self, '_yolo_tracker_generation', None)
+            )
+            if item.get('effect_yolo_locked', False) and same_tracker_session:
+                selected_id = item.get('effect_selected_person', -1)
+                try:
+                    selected_id = int(selected_id)
+                except (TypeError, ValueError):
+                    selected_id = -1
+                yolo_persons = [
+                    person for person in yolo_persons
+                    if person.get('track_id_valid', False)
+                    and person.get('id') is not None
+                    and int(person.get('id')) == selected_id
+                ]
 
-        if len(close_candidates) == 1:
-            return _reidentify_and_return(close_candidates[0][0])
+            bw, bh = predicted_bbox[2], predicted_bbox[3]
+            ref_diag = (bw * bw + bh * bh) ** 0.5
+            max_distance = min(
+                max(ref_diag * 2.5, max(h, w) * 0.035),
+                max(h, w) * 0.10,
+            )
+            nearby = []
+            for person in yolo_persons:
+                cy, cx = person['center']
+                distance = (
+                    (cx - predicted_center[1]) ** 2
+                    + (cy - predicted_center[0]) ** 2
+                ) ** 0.5
+                if distance <= max_distance:
+                    nearby.append((person, distance))
 
-        # Wider search with appearance -- still gated, just a looser radius
-        top_candidates = scored[:min(5, len(scored))]
-        if template is not None and top_candidates:
-            face_buffer = item.get('effect_face_buffer', [])
-            best_match, best_score = self._match_person_to_template(
-                frame, [p for p, _ in top_candidates], template,
-                last_center=predicted_center, face_buffer=face_buffer,
-                max_spatial_dist=max_close_dist * 2.0)
-            if best_match >= 0 and best_score > 0.25:
-                return _reidentify_and_return(top_candidates[best_match][0], best_score)
+            if nearby:
+                nearby.sort(key=lambda pair: pair[1])
+                candidates = [person for person, _ in nearby[:5]]
+                best_idx, best_score = self._match_person_to_template(
+                    frame, candidates, template,
+                    last_center=predicted_center,
+                    face_buffer=item.get('effect_face_buffer', []),
+                    max_spatial_dist=max_distance,
+                )
+                if best_idx >= 0:
+                    accepted_mask = make_verified_mask(
+                        candidates[best_idx], best_score
+                    )
+                    if accepted_mask is not None:
+                        return accepted_mask
 
-        # Low confidence — keep using stored template mask instead of switching
-        if predicted_bbox is not None:
-            warped = self._mask_from_tracked_bbox(item, frame, predicted_bbox)
-            if warped is not None and float(warped.max()) > 0:
-                return warped
-        stored = item.get('effect_person_mask_template')
-        if stored is not None and stored.size and stored.max() > 0:
-            if stored.shape[:2] != (h, w):
-                stored = cv2.resize(stored, (w, h), interpolation=cv2.INTER_LINEAR)
-            return stored
-
-        # Absolute last resort: closest person
-        matched = scored[0][0]
-        return _reidentify_and_return(matched)
+        # Fail closed: never paint at a stale predicted position after
+        # identity verification fails.
+        item['effect_track_miss_streak'] = min(
+            int(item.get('effect_track_miss_streak', 0)) + 1, 8
+        )
+        return empty_mask
 
     def _color_segment_person(self, frame, click_x, click_y, radius=None):
         """Build a person mask by sampling colors around the click point and
@@ -513,7 +1412,7 @@ class MasksMixin:
                 frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 gc_mask = np.zeros((h, w), np.uint8)
                 gc_mask[:] = cv2.GC_BGD
-                gc_mask[rx0:rx1, ry0:ry1] = cv2.GC_PR_FGD
+                gc_mask[ry0:ry1, rx0:rx1] = cv2.GC_PR_FGD
                 gc_mask[clean > 200] = cv2.GC_FGD
                 bgd_model = np.zeros((1, 64), np.float64)
                 fgd_model = np.zeros((1, 64), np.float64)
@@ -542,6 +1441,7 @@ class MasksMixin:
         mask_uint8 = cv2.medianBlur(mask_uint8, 7)
 
         # --- Stage 2: Connected-component spatial filter ---
+
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask_uint8, connectivity=8)
         if num_labels <= 1:
             return np.zeros((h, w), dtype=np.float32)
@@ -657,40 +1557,119 @@ class MasksMixin:
             print(f"GrabCut refinement failed: {e}")
         return None
 
-    def _predict_person_position(self, item, cur_w=None, cur_h=None, t=None):
-        """Chain-reaction position: returns the tracked position, rescaled to
-        the current frame's resolution if needed.
+    def _predict_person_position(self, item, cur_w=None, cur_h=None, frame_idx=None):
+        """Predict the selected person's centre from recent confirmed keyframes.
 
-        When *t* is supplied the position is interpolated from the keyframe
-        chain at that exact time, so seeking backwards to an earlier frame
-        yields that frame's real track instead of the newest keyframe (which
-        previously made gold outlines and arrows jump forward whenever the
-        playhead moved left).  Without *t* the most recently confirmed
-        position is returned, which is what the incremental tracker wants.
-        Returns (predicted_center, predicted_bbox) or (None, None)."""
-        if t is not None:
-            frame_idx = int(round(float(t) * 30))
-            center, bbox = self._get_tracked_center_for_frame(
-                item, frame_idx, cur_w=cur_w, cur_h=cur_h)
-            return center, bbox
+        The former implementation always returned the last confirmed centre.
+        That is safe for static objects but systematically lags behind a person
+        who is running, especially when optical flow is unavailable during a
+        preview seek or dropped frames. This version uses a short robust
+        median-velocity estimate from confirmed keyframes. It never changes
+        identity evidence: the predicted location only guides the detector
+        search window, and appearance/mask checks still decide the match.
+
+        `cur_w`/`cur_h`` rescale coordinates captured at preview resolution.
+        `frame_idx` is a source-frame index; if omitted, the current timeline
+        position is used for backward compatibility.
+        """
         keyframes = item.get('effect_tracking_keyframes', {})
         if not keyframes:
             return None, None
-        sorted_keys = sorted(keyframes.keys(), key=lambda k: int(k))
-        if len(sorted_keys) == 0:
+
+        try:
+            sorted_keys = sorted(keyframes.keys(), key=lambda k: int(k))
+            if not sorted_keys:
+                return None, None
+            latest_key = sorted_keys[-1]
+            latest_idx = int(latest_key)
+            latest = keyframes[latest_key]
+            center = latest.get('center')
+            bbox = latest.get('bbox')
+            if center is None or bbox is None:
+                return None, None
+
+            ref_w, ref_h = latest.get('ref_w'), latest.get('ref_h')
+            if cur_w and cur_h and ref_w and ref_h:
+                sx, sy = float(cur_w) / float(ref_w), float(cur_h) / float(ref_h)
+            else:
+                sx = sy = 1.0
+
+            cy = float(center[0]) * sy
+            cx = float(center[1]) * sx
+            bx, by, bw, bh = (
+                float(bbox[0]) * sx, float(bbox[1]) * sy,
+                float(bbox[2]) * sx, float(bbox[3]) * sy,
+            )
+
+            if frame_idx is None:
+                try:
+                    frame_idx = self._tracking_frame_index(item, None)
+                except Exception:
+                    frame_idx = latest_idx
+            target_idx = max(latest_idx, int(frame_idx))
+            delta = target_idx - latest_idx
+
+            # Estimate velocity from the last few accepted matches. Median
+            # velocity suppresses one-off detector jitter and remains useful
+            # when a preview frame is skipped.
+            if delta > 0 and len(sorted_keys) >= 2:
+                recent = sorted_keys[-4:]
+                velocities_x, velocities_y = [], []
+                for k0, k1 in zip(recent[:-1], recent[1:]):
+                    i0, i1 = int(k0), int(k1)
+                    dt = i1 - i0
+                    if dt <= 0:
+                        continue
+                    c0 = keyframes[k0].get('center')
+                    c1 = keyframes[k1].get('center')
+                    if c0 is None or c1 is None:
+                        continue
+                    velocities_y.append(
+                        (float(c1[0]) - float(c0[0])) * sy / dt
+                    )
+                    velocities_x.append(
+                        (float(c1[1]) - float(c0[1])) * sx / dt
+                    )
+
+                if velocities_x and velocities_y:
+                    vx = float(np.median(velocities_x))
+                    vy = float(np.median(velocities_y))
+                    speed = float((vx * vx + vy * vy) ** 0.5)
+                    frame_diag = float((float(cur_w or ref_w or 1) ** 2
+                                        + float(cur_h or ref_h or 1) ** 2) ** 0.5)
+                    person_diag = float((bw * bw + bh * bh) ** 0.5)
+                    # Reject implausible velocity caused by a bad keyframe.
+                    max_speed = max(3.0, min(person_diag * 0.18, frame_diag * 0.035))
+                    if speed > max_speed and speed > 1e-6:
+                        scale = max_speed / speed
+                        vx *= scale
+                        vy *= scale
+
+                    # Preview tracking can be evaluated every 13-17 frames,
+                    # not necessarily on every decoded source frame. Predict
+                    # across that real interval instead of stopping at 8 frames.
+                    predict_frames = min(delta, 16)
+                    dx, dy = vx * predict_frames, vy * predict_frames
+                    max_shift = max(person_diag * 1.20, frame_diag * 0.075)
+                    shift = float((dx * dx + dy * dy) ** 0.5)
+                    if shift > max_shift and shift > 1e-6:
+                        scale = max_shift / shift
+                        dx *= scale
+                        dy *= scale
+                    cx += dx
+                    cy += dy
+                    bx += dx
+                    by += dy
+
+            predicted_center = (cy, cx)
+            predicted_bbox = (bx, by, bw, bh)
+            return predicted_center, predicted_bbox
+
+        except Exception as exc:
+            print(f"[MASK-TRACK] motion prediction skipped: {exc}")
             return None, None
 
-        kf = keyframes[sorted_keys[-1]]
-        center, bbox = kf.get('center'), kf.get('bbox')
-        ref_w, ref_h = kf.get('ref_w'), kf.get('ref_h')
-        if not (cur_w and cur_h and ref_w and ref_h) or (ref_w == cur_w and ref_h == cur_h):
-            return center, bbox
-        sx, sy = cur_w / ref_w, cur_h / ref_h
-        rc = (center[0] * sy, center[1] * sx) if center else None
-        rb = (bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy) if bbox else None
-        return rc, rb
-
-    def _update_tracking_keyframe(self, item, frame, center, bbox, match_score=None, t=None):
+    def _update_tracking_keyframe(self, item, frame, center, bbox, match_score=None, t=None, person_mask=None):
         """Store or update the latest tracking keyframe and face buffer.
         Only updates on high-confidence matches to prevent drift.
         `t`: the actual time (seconds) of the frame being processed.
@@ -711,21 +1690,22 @@ class MasksMixin:
         Face features are appended to a rolling buffer (not blended),
         so the system remembers the person at different distances/angles."""
         if t is None:
-            t = self.playhead_t.get()
-        frame_idx = int(round(t * 30))
+            frame_idx = self._tracking_frame_index(item, None)
+        else:
+            frame_idx = self._tracking_effect_frame_index(item, t)
         keyframes = item.get('effect_tracking_keyframes', {})
 
         # Sanity-check the new position against where we predicted this
         # object to be, using a SIZE-AWARE radius (see the note in
-        # _get_motion_track_position). A wildly-off position isn't just a
-        # bad appearance-template update — if it gets written into the
+        # _get_motion_track_position). A wildly-off position isn't just
+        # a bad appearance-template update — if it gets written into the
         # keyframe history unconditionally (the old behaviour), it also
         # poisons the velocity prediction used for every frame after this
         # one, letting a single bad match cascade into a runaway drift
         # instead of self-correcting.
         num_keyframes = len(keyframes)
         h, w = frame.shape[:2]
-        predicted_center, _ = self._predict_person_position(item, cur_w=w, cur_h=h, t=t)
+        predicted_center, _ = self._predict_person_position(item, cur_w=w, cur_h=h, frame_idx=frame_idx)
         max_dim = max(h, w)
         bw, bh = bbox[2], bbox[3]
         ref_diag = (bw ** 2 + bh ** 2) ** 0.5 if (bw and bh) else max_dim * 0.04
@@ -752,24 +1732,21 @@ class MasksMixin:
             for old_key in sorted_keys[:-60]:
                 del keyframes[old_key]
         item['effect_tracking_keyframes'] = keyframes
-        self._maybe_refresh_track_template(item, frame, bbox, score=match_score)
-
-        # Extract appearance features
-        new_app = self._get_person_appearance(frame, bbox)
-        if new_app is None:
+        if item.get('effect_yolo_locked', False):
+            # Keep the click-time appearance and local image patch immutable.
+            # A false match must never teach the tracker a new identity.
             return
 
-        # Append new face features to rolling buffer (NOT blended)
-        # This preserves distinctive face features at different distances/angles
+        self._maybe_refresh_track_template(item, frame, bbox, score=match_score)
+        new_app = self._get_person_appearance(frame, bbox, person_mask)
+        if new_app is None:
+            return
         face_buffer = item.get('effect_face_buffer', [])
         if new_app.get('face_embedding') is not None or new_app.get('face_hist') is not None:
             face_buffer.append(new_app)
-        # Keep max 12 face samples — enough for multi-scale matching, not too old
         if len(face_buffer) > 12:
             face_buffer = face_buffer[-12:]
         item['effect_face_buffer'] = face_buffer
-
-        # Also keep main template updated with body histogram (body changes slowly, blend is fine)
         old_template = item.get('effect_person_template')
         if old_template is not None and new_app.get('body_hist') is not None and old_template.get('body_hist') is not None:
             new_app['body_hist'] = old_template['body_hist'] * 0.8 + new_app['body_hist'] * 0.2
@@ -861,110 +1838,175 @@ class MasksMixin:
         return self._generate_mask_from_bbox(frame, bbox)
 
     def _track_person_across_frames(self, item, frame_idx, persons, selected_id):
-        """Store initial tracking keyframe and template when person is first selected."""
-        if selected_id < 0 or selected_id >= len(persons):
-            selected_id = 0
+        """Start a new identity-verified tracking session for a selected person.
+
+        Detection buttons and preview clicks must seed the same identity data:
+        an instance mask (when available), a mask-aware appearance template,
+        and a clean motion/flow history. A bounding-box-only appearance sample
+        contains background and can make a nearby person look like the target.
+        """
+        if not persons or selected_id < 0 or selected_id >= len(persons):
+            return
+
         chosen = persons[selected_id]
         frame = self._get_preview_frame(item)
-        fw, fh = (frame.shape[1], frame.shape[0]) if frame is not None else (None, None)
-        # Start a FRESH tracking history for this newly-selected object.
-        # Carrying over keyframes left behind by a PREVIOUS selection
-        # corrupts the velocity prediction used every frame afterwards and
-        # can pull the tracker toward the old target instead of the one
-        # just picked.
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            return
+
+        h, w = frame.shape[:2]
+        fw, fh = w, h
+        bbox = tuple(int(round(float(v))) for v in chosen['bbox'])
+        center = tuple(int(round(float(v))) for v in chosen['center'])
+
+        # Normalize the exact detector instance mask to the preview frame.
+        person_mask = chosen.get('raw_mask', chosen.get('mask'))
+        if person_mask is not None:
+            try:
+                person_mask = np.asarray(person_mask, dtype=np.float32).squeeze()
+                if person_mask.ndim != 2 or person_mask.size == 0:
+                    person_mask = None
+                else:
+                    if person_mask.shape != (h, w):
+                        person_mask = cv2.resize(
+                            person_mask, (w, h), interpolation=cv2.INTER_LINEAR
+                        )
+                    if float(np.nanmax(person_mask)) > 1.0:
+                        person_mask = person_mask / 255.0
+                    person_mask = np.clip(
+                        np.nan_to_num(person_mask, nan=0.0), 0.0, 1.0
+                    )
+                    if int(np.count_nonzero(person_mask >= 0.30)) < 30:
+                        person_mask = None
+            except Exception:
+                person_mask = None
+
+        # If this detector has no instance mask, ask the existing segmentation
+        # pipeline for a foreground seed. Never pretend a rectangle is a
+        # high-quality silhouette; it is only the final fallback.
+        if person_mask is None:
+            try:
+                person_mask = self._segment_tracked_person(frame, bbox, center)
+            except Exception:
+                person_mask = None
+        if person_mask is None:
+            try:
+                person_mask = self._generate_mask_from_bbox(frame, bbox)
+            except Exception:
+                person_mask = None
+        if person_mask is not None:
+            person_mask = np.asarray(person_mask, dtype=np.float32)
+            if person_mask.shape[:2] != (h, w):
+                person_mask = cv2.resize(
+                    person_mask, (w, h), interpolation=cv2.INTER_LINEAR
+                )
+            if float(np.nanmax(person_mask)) > 1.0:
+                person_mask = person_mask / 255.0
+            person_mask = np.clip(np.nan_to_num(person_mask, nan=0.0), 0.0, 1.0)
+
+        # A new selection must not inherit any previous subject's motion state.
+        for state_key in (
+            'effect_flow_prev_gray', 'effect_flow_prev_mask',
+            'effect_flow_frame_idx', 'effect_flow_last_mask',
+            'effect_flow_last_frame_idx', 'effect_flow_bbox',
+            'effect_flow_center', 'effect_flow_only_last_frame_idx',
+            'effect_last_detector_frame_idx', 'effect_last_yolo_detection_id',
+            '_gold_outline_flow_cache',
+        ):
+            item.pop(state_key, None)
+        item['effect_selection_token'] = int(
+            item.get('effect_selection_token', 0)
+        ) + 1
+
+        item['_sam_anchor'] = int(frame_idx)
+        item['_sam_token'] = item.get('effect_selection_token')
+        bx, by, bw, bh = bbox
+        item['_sam_box'] = (bx/w, by/h, (bx+bw)/w, (by+bh)/h)
+        item['_sam_point'] = None
+
+        # Start a fresh history for the newly selected identity.
+        try:
+            selection_time = float(self.playhead_t.get())
+        except Exception:
+            selection_time = float(frame_idx) / max(1.0, float(self._get_tracking_fps(item)))
         item['effect_tracking_keyframes'] = {
             str(frame_idx): {
-                'center': chosen['center'],
-                'bbox': chosen['bbox'],
-                'person_id': selected_id,
-                'time': self.playhead_t.get(),
+                'center': center,
+                'bbox': bbox,
+                'person_id': chosen.get('id', selected_id),
+                'time': selection_time,
                 'ref_w': fw,
                 'ref_h': fh,
             }
         }
         item['effect_track_miss_streak'] = 0
         item['effect_last_match_frame_idx'] = frame_idx
-        # Store appearance template for cross-frame tracking
-        if frame is not None:
-            new_app = self._get_person_appearance(frame, chosen['bbox'])
-            if new_app is not None:
-                item['effect_person_template'] = new_app
-            item['effect_track_template_patch'], item['effect_track_template_inner_offset'] = self._extract_track_template_patch(frame, chosen['bbox'])
-            item['effect_track_template_ref_wh'] = (fw, fh)
-            mask = chosen.get('raw_mask')
-            if mask is None:
-                mask = self._generate_mask_from_bbox(frame, chosen['bbox'])
-            if mask is not None:
-                self._set_person_mask_template(item, mask, chosen['bbox'], ref_wh=(fw, fh))
-        # A different object was picked from the person buttons: discard the
-        # previous subject's painted strokes instead of stretching them.
-        self._rebase_person_mask_edits(item, chosen['bbox'], reset=True)
+        item['effect_person_mask_template'] = (
+            person_mask.copy() if person_mask is not None else None
+        )
 
-    def _get_tracked_center_for_frame(self, item, frame_idx, cur_w=None, cur_h=None):
-        """Interpolate the tracking chain at *frame_idx*.
+        # This immutable click/selection-time descriptor is the identity
+        # reference. Do not replace it with a rolling sample from later frames.
+        new_app = self._get_person_appearance(frame, bbox, person_mask)
+        if new_app is not None:
+            item['effect_person_template'] = new_app
+            item['effect_identity_template'] = copy.deepcopy(new_app)
+            item['effect_face_buffer'] = [new_app]
+        else:
+            item['effect_person_template'] = None
+            item['effect_identity_template'] = None
+            item['effect_face_buffer'] = []
 
-        Every keyframe remembers the resolution it was captured at; each is
-        rescaled into ``cur_w`` x ``cur_h`` before interpolation, so a chain
-        captured in the preview canvas still lands correctly on an
-        export-resolution frame.  Works for seeks in either direction."""
+        item['effect_track_template_patch'], item['effect_track_template_inner_offset'] = (
+            self._extract_track_template_patch(frame, bbox)
+        )
+        item['effect_track_template_ref_wh'] = (fw, fh)
+
+        # Seed optical flow with the exact selected mask so the first temporal
+        # step starts from the same subject that produced the identity template.
+        if person_mask is not None:
+            try:
+                item['effect_flow_prev_gray'] = cv2.cvtColor(
+                    frame, cv2.COLOR_RGB2GRAY
+                )
+                item['effect_flow_prev_mask'] = person_mask.copy()
+                item['effect_flow_frame_idx'] = int(frame_idx)
+                item['effect_flow_last_mask'] = person_mask.copy()
+                item['effect_flow_last_frame_idx'] = int(frame_idx)
+                item['effect_flow_bbox'] = bbox
+                item['effect_flow_center'] = center
+            except Exception as exc:
+                print(f"[MASK-TRACK] could not seed selection flow: {exc}")
+
+    def _get_tracked_center_for_frame(self, item, frame_idx):
         keyframes = item.get('effect_tracking_keyframes', {})
-        if not keyframes:
-            return None, None
-        if not (cur_w and cur_h):
-            newest = keyframes[sorted(keyframes.keys(), key=lambda k: int(k))[-1]]
-            cur_w, cur_h = newest.get('ref_w'), newest.get('ref_h')
-
-        def _centre_and_size(kf):
-            center = kf.get('center')
-            bbox = kf.get('bbox')
-            if not center or not bbox:
-                return None, None
-            cy, cx = float(center[0]), float(center[1])
-            bw, bh = float(bbox[2]), float(bbox[3])
-            rw, rh = kf.get('ref_w'), kf.get('ref_h')
-            if rw and rh and cur_w and cur_h and (rw != cur_w or rh != cur_h):
-                cx *= cur_w / rw
-                cy *= cur_h / rh
-                bw *= cur_w / rw
-                bh *= cur_h / rh
-            return (cy, cx), (bw, bh)
-
-        def _box_from_center(center, size):
-            cy, cx = center
-            bw, bh = size
-            bx = int(round(cx - bw / 2.0))
-            by = int(round(cy - bh / 2.0))
-            return (bx, by, max(1, int(round(bw))), max(1, int(round(bh))))
-
-        exact = keyframes.get(str(frame_idx))
-        if exact is not None:
-            center, size = _centre_and_size(exact)
-            if center is not None:
-                return ((int(round(center[0])), int(round(center[1]))),
-                        _box_from_center(center, size))
-
+        key = str(frame_idx)
+        if key in keyframes:
+            return keyframes[key]['center'], keyframes[key]['bbox']
         sorted_keys = sorted(keyframes.keys(), key=lambda k: int(k))
+        if not sorted_keys:
+            return None, None
         before = [k for k in sorted_keys if int(k) <= frame_idx]
         after = [k for k in sorted_keys if int(k) > frame_idx]
         if before and after:
             k0, k1 = before[-1], after[0]
             t0, t1 = int(k0), int(k1)
             alpha = (frame_idx - t0) / max(1, t1 - t0)
-            c0, s0 = _centre_and_size(keyframes[k0])
-            c1, s1 = _centre_and_size(keyframes[k1])
-            if c0 is not None and c1 is not None:
-                center = (c0[0] + alpha * (c1[0] - c0[0]),
-                          c0[1] + alpha * (c1[1] - c0[1]))
-                size = (s0[0] + alpha * (s1[0] - s0[0]),
-                        s0[1] + alpha * (s1[1] - s0[1]))
-                return ((int(round(center[0])), int(round(center[1]))),
-                        _box_from_center(center, size))
-        k0 = before[-1] if before else after[0]
-        center, size = _centre_and_size(keyframes[k0])
-        if center is None:
-            return None, None
-        return ((int(round(center[0])), int(round(center[1]))),
-                _box_from_center(center, size))
+            c0 = keyframes[k0]['center']
+            c1 = keyframes[k1]['center']
+            cy = int(c0[0] + alpha * (c1[0] - c0[0]))
+            cx = int(c0[1] + alpha * (c1[1] - c0[1]))
+            b0 = keyframes[k0]['bbox']
+            bw = int(b0[2] + alpha * (keyframes[k1]['bbox'][2] - b0[2]))
+            bh = int(b0[3] + alpha * (keyframes[k1]['bbox'][3] - b0[3]))
+            bx = int(cx - bw // 2)
+            by = int(cy - bh // 2)
+            return (cy, cx), (bx, by, bw, bh)
+        elif before:
+            k0 = before[-1]
+            return keyframes[k0]['center'], keyframes[k0]['bbox']
+        else:
+            k0 = after[0]
+            return keyframes[k0]['center'], keyframes[k0]['bbox']
 
     def _detect_subject_center(self, frame):
         h, w = frame.shape[:2]

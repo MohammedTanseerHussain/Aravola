@@ -28,8 +28,19 @@ Optional extras:
 
 ```powershell
 python -m pip install -r requirements-api.txt    # FastAPI backend
-python -m pip install -r requirements-vision.txt # YOLO tracking (pulls in Torch)
+python -m pip install -r requirements-vision.txt # YOLO + SAM 2.1 + ReID (pulls in Torch)
 ```
+
+The vision extras build SAM 2.1 and torchreid from source; install them with
+`--no-build-isolation` if pip's isolated build environment lacks numpy/Cython.
+Then download the model weights (SAM 2.1 small, YOLOv8m-seg, OSNet) with:
+
+```powershell
+python setup_models.py
+```
+
+The complete gold-outline effect uses these for precomputed, identity-verified
+person masks; setting `ARAVOLA_SAM=0` falls back to live YOLO tracking.
 
 ### 2. Start the desktop editor
 

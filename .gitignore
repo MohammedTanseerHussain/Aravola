@@ -36,3 +36,9 @@ temp_audio_*
 
 # Local archives of throwaway temp renders
 archive/temp/
+
+# Large vision models: download with `python setup_models.py` instead of
+# committing them (GitHub rejects files over 100 MB).
+assets/models/sam2.1_hiera_small.pt
+assets/models/osnet_x0_25_msmt17.pth
+assets/models/yolov8m-seg.pt

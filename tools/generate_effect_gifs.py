@@ -189,6 +189,10 @@ def main():
     app.smart_fill_var.set(True)
     app.effect_global_enabled.set(True)
     app._sync_ui_settings_cache()
+    # The generator suppresses YOLO, so force the gold effect to use the
+    # instance mask we already prepared instead of its live identity gate.
+    app._get_gold_outline_cached_mask = (
+        lambda frame, item, t, selected_id: item.get("effect_mask_painting"))
 
     def render(slug, apply_fn, count=12, person=False, duration=PER_FRAME_MS, **overrides):
         frame = load_photo(slug)

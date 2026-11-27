@@ -33,15 +33,14 @@ class EffectsGoldMixin:
         # Thick ring from lightly smoothed base (preserves finger contours)
         base_smooth = cv2.GaussianBlur(base, (5, 5), 0)
         base_smooth_u8 = (np.clip(base_smooth, 0, 1) * 255).astype(np.uint8)
-        thick_ring = cv2.dilate(base_smooth_u8, np.ones((7, 7), np.uint8), iterations=2)
+        thick_ring = cv2.dilate(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring_inner = cv2.erode(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring = np.clip(thick_ring.astype(np.float32) - thick_ring_inner.astype(np.float32), 0, 255) / 255.0
-        thick_ring = cv2.GaussianBlur(thick_ring, (5, 5), 0)
-        # The outline must START at the person's edge. Eroding the base here
-        # used to push every glow/ring layer a few pixels outward, leaving a
-        # visible gap between the subject and its gold boundary.
-        inv_mask = 1.0 - np.clip(base, 0, 1)
-        inv_mask = cv2.GaussianBlur(inv_mask, (3, 3), 0)
+        thick_ring = cv2.GaussianBlur(thick_ring, (3, 3), 0)
+        # Erode base to open narrow gaps (e.g., between fingers) so light passes through
+        base_eroded = cv2.erode(base_u8, np.ones((3, 3), np.uint8), iterations=1)
+        inv_mask = 1.0 - base_eroded.astype(np.float32) / 255.0
+        inv_mask = cv2.GaussianBlur(inv_mask, (7, 7), 0)
         # Incorporate drawn edges with same styling as regular edge_mask
         if drawn_edges is not None and drawn_edges.max() > 0:
             de = cv2.GaussianBlur(drawn_edges, (5, 5), 0).astype(np.float32)
@@ -87,15 +86,14 @@ class EffectsGoldMixin:
         # Thick ring from lightly smoothed base (preserves finger contours)
         base_smooth = cv2.GaussianBlur(base, (5, 5), 0)
         base_smooth_u8 = (np.clip(base_smooth, 0, 1) * 255).astype(np.uint8)
-        thick_ring = cv2.dilate(base_smooth_u8, np.ones((9, 9), np.uint8), iterations=2)
+        thick_ring = cv2.dilate(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring_inner = cv2.erode(base_smooth_u8, np.ones((3, 3), np.uint8), iterations=1)
         thick_ring = np.clip(thick_ring.astype(np.float32) - thick_ring_inner.astype(np.float32), 0, 255) / 255.0
-        thick_ring = cv2.GaussianBlur(thick_ring, (7, 7), 0)
-        # The outline must START at the person's edge. Eroding the base here
-        # used to push every glow/ring layer a few pixels outward, leaving a
-        # visible gap between the subject and its gold boundary.
-        inv_mask = 1.0 - np.clip(base, 0, 1)
-        inv_mask = cv2.GaussianBlur(inv_mask, (3, 3), 0)
+        thick_ring = cv2.GaussianBlur(thick_ring, (3, 3), 0)
+        # Erode base to open narrow gaps (e.g., between fingers) so light passes through
+        base_eroded = cv2.erode(base_u8, np.ones((3, 3), np.uint8), iterations=1)
+        inv_mask = 1.0 - base_eroded.astype(np.float32) / 255.0
+        inv_mask = cv2.GaussianBlur(inv_mask, (7, 7), 0)
         # Incorporate drawn edges with same styling as regular edge_mask
         if drawn_edges is not None and drawn_edges.max() > 0:
             de = cv2.GaussianBlur(drawn_edges, (7, 7), 0).astype(np.float32)
@@ -145,7 +143,7 @@ class EffectsGoldMixin:
         # Thicker ring from smoothed mask (for smooth glow contours)
         smooth_mask = self._smooth_mask_for_outline(mask)
         smooth_uint8 = (smooth_mask * 255).astype(np.uint8)
-        dilate_k = np.ones((11, 11), np.uint8)
+        dilate_k = np.ones((5, 5), np.uint8)
         erode_k = np.ones((5, 5), np.uint8)
         dilated = cv2.dilate(smooth_uint8, dilate_k, iterations=1)
         eroded = cv2.erode(smooth_uint8, erode_k, iterations=1)
@@ -156,8 +154,8 @@ class EffectsGoldMixin:
         outer_glow = np.clip(1.0 - dist_norm, 0, 1)
         outer_glow = cv2.GaussianBlur(outer_glow, (21, 21), 0)
 
-        # Keep the boundary tight to the silhouette (no erosion gap).
-        inv_mask = 1.0 - cv2.GaussianBlur(np.clip(base, 0, 1), (3, 3), 0)
+        base_eroded = cv2.erode(base_uint8, np.ones((3, 3), np.uint8), iterations=1)
+        inv_mask = 1.0 - cv2.GaussianBlur(base_eroded.astype(np.float32) / 255.0, (7, 7), 0)
 
         combined = frame.astype(np.float32)
 
@@ -510,7 +508,7 @@ class EffectsGoldMixin:
         golden_layer += haze[..., np.newaxis] * color_outer_f * glow * time_factor * 1.2
 
         # 5. Soft outline around person body (inner color — sharp edge)
-        edge_width = 8.0
+        edge_width = 2.5
         edge_out = np.clip(dist_outside / edge_width, 0, 1)
         edge_out = 1.0 - edge_out
         edge_out = np.clip(edge_out, 0, 1)
@@ -535,6 +533,215 @@ class EffectsGoldMixin:
 
         return np.clip(combined, 0, 255).astype(np.uint8)
 
+    def _stabilize_gold_outline_mask(self, mask):
+        """Remove tiny segmentation islands and soften one-pixel edge chatter."""
+        if mask is None: return None
+        try:
+            m = np.asarray(mask, dtype=np.float32)
+            if m.ndim != 2: return None
+            m = np.clip(np.nan_to_num(m, nan=0.0), 0.0, 1.0)
+            binary = (m >= 0.34).astype(np.uint8)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+            if count > 1:
+                total = int(binary.sum())
+                minimum = max(8, int(total * 0.00018))
+                keep = np.zeros_like(binary)
+                for label in range(1, count):
+                    if int(stats[label, cv2.CC_STAT_AREA]) >= minimum:
+                        keep[labels == label] = 1
+                if int(keep.sum()) >= max(25, int(total * 0.35)):
+                    m *= keep.astype(np.float32)
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3)), iterations=1)
+            return np.clip(cv2.GaussianBlur(m, (3,3), 0), 0.0, 1.0)
+        except Exception as exc:
+            print("[GOLD-OUTLINE] mask stabilization skipped:", exc)
+            return mask
+
+    def _external_gold_silhouette(self, mask):
+        """Clean isolated specks while retaining genuine silhouette gaps."""
+        m = np.clip(np.nan_to_num(np.asarray(mask, dtype=np.float32)), 0, 1)
+        binary = (m >= 0.5).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        if count <= 1:
+            return np.zeros_like(m)
+        largest = int(stats[1:, cv2.CC_STAT_AREA].max())
+        minimum = max(3, int(largest * 0.0005))
+        keep = np.zeros(count, dtype=np.uint8)
+        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= minimum
+        cleaned = keep[labels].astype(np.float32)
+        # Do not fill holes or close narrow gaps between limbs.
+        return cv2.GaussianBlur(cleaned, (3, 3), 0.55)
+
+    def _get_gold_outline_cached_mask(self, frame, item, t, selected_id):
+        """Reuse a person mask between nearby playback frames using optical flow.
+
+        Expensive person segmentation/tracking is refreshed periodically. Between
+        refreshes, dense optical flow propagates the previous mask to the current
+        frame. Non-sequential scrubbing, clip changes, selection changes, and
+        large frame jumps force a fresh mask instead of reusing stale identity data.
+        """
+        h, w = frame.shape[:2]
+        fps = 30.0
+        try:
+            fps = float(self._get_tracking_fps(item))
+            if not np.isfinite(fps) or fps <= 0:
+                fps = 30.0
+        except Exception:
+            pass
+
+        try:
+            # ``t`` is clip-local time in preview/export. Keep the gold
+            # outline cache on the same source-frame clock as the selected
+            # person tracker (which also accounts for trim and playback speed).
+            frame_index = self._tracking_effect_frame_index(item, t)
+        except Exception:
+            try:
+                frame_index = int(round(max(0.0, float(t)) * fps))
+            except (TypeError, ValueError):
+                frame_index = -1
+
+        if selected_id >= 0 or selected_id == -2:
+            try:
+                from .sam_subject import get_mask, eligible
+                sam_mask = get_mask(item, frame_index, frame.shape)
+                if sam_mask is not None:
+                    return sam_mask
+                if eligible(item):
+                    # Prefer the exact clicked mask at the anchor.
+                    if frame_index == item.get('_sam_anchor'):
+                        seed = item.get('effect_person_mask_template')
+                        if seed is not None:
+                            return cv2.resize(np.asarray(seed,dtype=np.float32),(w,h))
+                    # Missing cache entries must not mutate live identity state.
+                    return None
+            except Exception as exc:
+                print("[SAM2] Cache error:", exc)
+                if "_sam_anchor" in item and item.get("_sam_token") == item.get("effect_selection_token"):
+                    return None
+
+        cache = item.get("_gold_outline_flow_cache")
+        cache_key = (
+            item.get("path"),
+            selected_id,
+            item.get("effect_selection_token"),
+            item.get("clip_start", 0.0),
+            item.get("speed", 1.0),
+            item.get("_highlight_effect"),
+            (h, w),
+            item.get("effect_variation", "ethereal"),
+        )
+
+        if (isinstance(cache, dict) and cache.get("key") == cache_key
+                and cache.get("frame_index") == frame_index
+                and cache.get("frame") is not None
+                and np.array_equal(cache["frame"], frame)):
+            return cache["mask"].copy()
+
+        # Optical-flow propagation is intended for live sequential playback.
+        # For paused previews and arbitrary seeks, compute an accurate fresh mask.
+        playing = bool(getattr(self, "is_playing", False))
+        sequential = (
+            isinstance(cache, dict)
+            and cache.get("key") == cache_key
+            and frame_index > cache.get("frame_index", -1)
+            and 0 < frame_index - cache.get("frame_index", -1) <= 3
+            and cache.get("mask") is not None
+            and cache.get("gray") is not None
+        )
+
+        # A user-selected person must use a fresh instance mask on every
+        # playback frame. Optical-flow propagation can drift onto a nearby
+        # person when bodies overlap or cross. Keep the cheaper flow cache
+        # only for automatic/unselected subjects.
+        refresh_interval = 1 if (selected_id >= 0 or selected_id == -2) else 6
+        refresh_due = (
+            not sequential
+            or not playing
+            or frame_index - cache.get("last_refresh_index", -10**9) >= refresh_interval
+        )
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        mask = None
+
+        if sequential and playing and not refresh_due:
+            try:
+                # Calculate backward flow (current -> previous) so remap can
+                # sample the previous mask at the corresponding old position.
+                flow = cv2.calcOpticalFlowFarneback(
+                    gray,
+                    cache["gray"],
+                    None,
+                    pyr_scale=0.5,
+                    levels=2,
+                    winsize=15,
+                    iterations=2,
+                    poly_n=5,
+                    poly_sigma=1.1,
+                    flags=0,
+                )
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                map_x = xx + flow[..., 0]
+                map_y = yy + flow[..., 1]
+                mask = cv2.remap(
+                    cache["mask"].astype(np.float32),
+                    map_x,
+                    map_y,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                # Reject degenerate propagation; refresh rather than display
+                # a completely lost or exploded mask.
+                if mask is None or not np.isfinite(mask).all() or float(mask.max()) < 0.01:
+                    mask = None
+            except Exception as exc:
+                print("[GOLD-OUTLINE] optical-flow propagation failed:", exc)
+                mask = None
+
+        if mask is None:
+            if selected_id >= 0 or selected_id == -2:
+                mask = self._get_selected_person_mask(frame, item, t=t)
+            else:
+                mask = self._get_mediapipe_mask(frame)
+                if mask is None:
+                    persons = self._detect_all_persons(frame)
+                    if persons:
+                        cy, cx = h // 2, w // 2
+                        best = min(
+                            persons,
+                            key=lambda person: (
+                                (person['center'][0] - cy) ** 2
+                                + (person['center'][1] - cx) ** 2
+                            ),
+                        )
+                        mask = self._generate_mask_from_bbox(frame, best['bbox'])
+            refreshed = True
+        else:
+            refreshed = False
+
+        if mask is None:
+            item.pop("_gold_outline_flow_cache", None)
+            return None
+
+        if mask.shape[:2] != (h, w):
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        mask = np.clip(mask.astype(np.float32), 0.0, 1.0)
+        mask = self._stabilize_gold_outline_mask(mask)
+
+        # Cache a private copy: downstream effect code may resize or combine it.
+        item["_gold_outline_flow_cache"] = {
+            "key": cache_key,
+            "frame_index": frame_index,
+            "last_refresh_index": frame_index if refreshed else cache.get("last_refresh_index", frame_index),
+            "gray": gray,
+            "frame": frame.copy(),
+            "mask": mask.copy(),
+        }
+        return mask
+
+
+    # PATCH32_ANGEL_AURA
     def _create_cinematic_angel_aura(
         self, frame, mask, color_inner, color_outer,
         opacity, glow, time_factor
@@ -902,10 +1109,7 @@ class EffectsGoldMixin:
     def apply_dreamy_angel_effect(self, frame, item, t):
         if item.get('effect', 'none') != 'gold_outline':
             return frame
-        effect_on = getattr(self, '_effect_global_on', None)
-        if effect_on is None:
-            effect_on = bool(self.effect_global_enabled.get())
-        if not effect_on:
+        if not self.effect_global_enabled.get():
             return frame
 
         opacity = float(item.get('effect_opacity', 0.7))
@@ -939,10 +1143,10 @@ class EffectsGoldMixin:
         if h == 0 or w == 0:
             return frame
 
-        # Use the edited mask when the user painted one; otherwise the stored
-        # silhouette warped to the current tracked bbox.  This is the single
-        # authoritative source shared by every person-dependent effect.
-        mask = self._get_edited_person_mask(frame, item, t=t)
+        # Reuse/propagate the previous mask during sequential playback so
+        # expensive segmentation and detector work does not block every frame.
+        selected_id = int(item.get('effect_selected_person', -1))
+        mask = self._get_gold_outline_cached_mask(frame, item, t, selected_id)
 
         if mask is None:
             return frame
@@ -955,18 +1159,33 @@ class EffectsGoldMixin:
         if mask.shape[:2] != (h, w):
             mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
 
+        mask = self._external_gold_silhouette(mask)
         original_mask = mask.copy()
+        painting = item.get('effect_mask_painting')
+        if painting is not None and item.get('effect_mask_user_edited', False):
+            ph, pw = painting.shape[:2]
+            if ph != h or pw != w:
+                paint_resized = cv2.resize(painting, (w, h), interpolation=cv2.INTER_LINEAR)
+            else:
+                paint_resized = painting
+            mask = mask * np.clip(paint_resized, 0, 1)
 
         color_name = item.get('effect_color_variation', 'Gold (Default)')
         palette_entry = self.COLOR_PALETTE.get(color_name, ((255, 200, 50), (200, 140, 20)))
         color_inner, color_outer = palette_entry
 
-        if variation in ('Royal Cinematic', 'Divine Angel', 'Celestial Energy', 'Golden Inferno'):
-            result = self._p44_render_aura(frame, mask, color_inner, color_outer, opacity, glow, time_factor, variation, t)
+        if variation in (
+            'Royal Cinematic',
+            'Divine Angel',
+            'Celestial Energy',
+            'Golden Inferno'
+        ):
+            result = self._p44_render_aura(
+                frame, mask, color_inner, color_outer,
+                opacity, glow, time_factor, variation, t
+            )
         elif variation in ('ethereal', 'Classic Gold'):
             result = self._create_cinematic_angel_aura(frame, mask, color_inner, color_outer, opacity, glow, time_factor)
-        elif variation == 'ethereal_legacy':
-            result = self._create_god_ray_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)
         elif variation == 'neon':
             result = self._create_ethereal_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)
         elif variation == 'spacy_game_rays':
@@ -974,14 +1193,23 @@ class EffectsGoldMixin:
         elif variation == 'gabriel_rays':
             result = self._create_kaka_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)
         elif variation == 'angel_rays':
-            bbox = self._get_person_bbox_for_item(frame, item, t=t)
-            result = self._create_holy_aura_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask, bbox)
+            # The selected person's predicted box is already maintained by
+            # the tracking pipeline. Avoid a second YOLO pass just for rays.
+            bbox = None
+            if selected_id >= 0 or selected_id == -2:
+                try:
+                    _, bbox = self._predict_person_position(
+                        item, cur_w=w, cur_h=h
+                    )
+                except Exception:
+                    bbox = None
+            result = self._create_cinematic_angel_aura(frame, mask, color_inner, color_outer, opacity, glow, time_factor)
         else:
             return frame
 
         # Overlay drawn mask edges on top of result (outside inv_mask, so always visible)
-        drawn = self._get_drawn_mask_for_frame(item, frame, t=t)
-        if drawn is not None and item.get('effect_mask_user_edited', False) and float(drawn.max()) > 0:
+        drawn = item.get('effect_drawn_mask')
+        if drawn is not None and item.get('effect_mask_user_edited', False):
             dh, dw = drawn.shape[:2]
             if dh != h or dw != w:
                 drawn_resized = cv2.resize(drawn, (w, h), interpolation=cv2.INTER_LINEAR)

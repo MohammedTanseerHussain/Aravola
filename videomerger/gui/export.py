@@ -416,6 +416,10 @@ class ExportMixin:
                         ).set_duration(clip_dur)
 
                 if item.get('effect') == 'gold_outline' and settings['effect_global_enabled']:
+                    # Precomputed SAM/hybrid masks must be complete before the
+                    # gold-outline effect reads them during export.
+                    from .sam_subject import wait_ready
+                    wait_ready(item)
                     clip = clip.fl(lambda gf, tt: self.apply_dreamy_angel_effect(gf(tt), item, tt))
 
                 if item.get('effect_thug_life_enabled', False):
