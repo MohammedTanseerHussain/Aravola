@@ -100,6 +100,9 @@ class CoreMixin:
         self._final_preview_job = None
         self._interactive_mode = False
         self._preview_base_cache = {}   # {preview_cache_key: PIL.Image}
+        self._preview_final_cache = {}  # fully composited preview frames
+        self._preview_final_cache_max = 4
+        self._last_preview_done = 0.0
         self._preview_cache_max = 6
         self._tracking_epoch = 0
         self._person_mask_cache = {}
@@ -136,6 +139,12 @@ class CoreMixin:
         # Preload heavy MoviePy imports in background — UI stays responsive.
         # Pygame/SDL is intentionally left to toggle_play() on the main thread.
         threading.Thread(target=self._preload_heavy_deps, daemon=True).start()
+
+    def _clear_preview_caches(self):
+        """Invalidate all cached preview frames (base and composited)."""
+        self._preview_base_cache.clear()
+        self._preview_final_cache.clear()
+        self._preview_final_cache.clear()
 
     def _post_ui(self, callback, *args, **kwargs):
         """Run *callback* on the Tk main thread (safe from any worker thread)."""
@@ -247,7 +256,7 @@ class CoreMixin:
         self.selected_idx = None
         self.selected_audio_idx = None
         self.timeline_dirty = True
-        self._preview_base_cache.clear()
+        self._clear_preview_caches()
         self._invalidate_person_tracking()
         self.update_global_preview()
         self.render_inspector()
@@ -273,7 +282,7 @@ class CoreMixin:
         self.selected_idx = None
         self.selected_audio_idx = None
         self.timeline_dirty = True
-        self._preview_base_cache.clear()
+        self._clear_preview_caches()
         self._invalidate_person_tracking()
         self.update_global_preview()
         self.render_inspector()

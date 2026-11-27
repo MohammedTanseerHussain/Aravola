@@ -127,10 +127,11 @@ class PlaybackMixin:
 
     def _do_preview_update(self):
         self._preview_pending = False
-        # Live playback renders in the same fast/low-res mode as dragging a
-        # slider — full quality on every frame at up to 15fps isn't
-        # achievable with this pipeline, so match what every NLE does and
-        # trade a bit of fidelity for smoothness while actually playing.
+        # Drop preview work when the last render is still fresh. Playback
+        # keeps advancing the playhead, but we never queue a backlog of
+        # expensive preview renders that would freeze the UI.
+        if time.time() - getattr(self, '_last_preview_done', 0.0) < 0.005:
+            return
         self._interactive_mode = True
         self.update_global_preview()
 

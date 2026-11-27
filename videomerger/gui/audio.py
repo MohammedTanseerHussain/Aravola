@@ -170,7 +170,7 @@ class AudioMixin:
         item['audio_offset'] = 0.0
         item['muted'] = False
         self.timeline_dirty = True
-        self._preview_base_cache.clear()
+        self._clear_preview_caches()
         self.refresh_timeline()
         self.render_inspector()
         self._debounced_preview(delay=30, interactive=True)
@@ -189,7 +189,7 @@ class AudioMixin:
         if old_path:
             self.waveforms.pop(f"wave_{old_path}", None)
         self.timeline_dirty = True
-        self._preview_base_cache.clear()
+        self._clear_preview_caches()
         self.refresh_timeline()
         self.render_inspector()
         self._debounced_preview(delay=30, interactive=True)

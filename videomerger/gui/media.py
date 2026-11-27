@@ -162,7 +162,7 @@ class MediaMixin:
                     self.create_clip_model(kind, path, os.path.basename(path)))
             self.selected_idx = len(self.media_queue) - 1
             self.selected_audio_idx = None
-            self._preview_base_cache.clear()
+            self._clear_preview_caches()
             self._invalidate_person_tracking()
             self.refresh_timeline()
             # Park the playhead on the newly added clip so its first frame is
@@ -268,7 +268,7 @@ class MediaMixin:
             item['name'] = os.path.basename(path)
             item['clip_start'] = 0.0
             item['clip_end'] = 0.0
-            self._preview_base_cache.clear()
+            self._clear_preview_caches()
 
         self.update_global_preview()
         self.refresh_timeline()
@@ -428,7 +428,7 @@ class MediaMixin:
                 min(old_idx, len(self.media_queue) - 1) if self.media_queue else None)
 
         self.timeline_dirty = True
-        self._preview_base_cache.clear()
+        self._clear_preview_caches()
         self._invalidate_person_tracking()
         self.refresh_timeline()
         if self.selected_idx is not None:

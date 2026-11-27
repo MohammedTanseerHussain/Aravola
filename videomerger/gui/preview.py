@@ -22,6 +22,62 @@ from .runtime import (
 class PreviewMixin:
     """Full-resolution preview and clip-frame composition."""
 
+    def _apply_scaled_overlay(self, img, apply_fn, item, t, scale=0.34):
+        """Apply a lighting overlay at reduced resolution and upscale its delta.
+
+        These effects are large-kernel blurs over the whole frame; doing them at
+        960x540 costs ~1-2 s each. Computing the light *difference* on a small
+        frame and scaling it back keeps the original image detail while making
+        the effect roughly an order of magnitude faster.
+        """
+        import cv2
+
+        arr = np.asarray(img)
+        h, w = arr.shape[:2]
+        if w < 320 or h < 180:
+            return np.asarray(apply_fn(arr.copy(), item, t), dtype=np.uint8)
+        sw, sh = max(160, int(w * scale)), max(90, int(h * scale))
+        small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
+        out = np.asarray(apply_fn(small, item, t), dtype=np.int16)
+        delta = out - small.astype(np.int16)
+        delta = cv2.resize(
+            delta.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(arr.astype(np.float32) + delta, 0, 255).astype(np.uint8)
+
+    def _apply_fast_overlays(self, img, effects, item, t, scale=0.30):
+        """Apply several interactive overlays in one downscale/upscale cycle."""
+        import cv2
+
+        arr = np.asarray(img)
+        h, w = arr.shape[:2]
+        sw, sh = max(160, int(w * scale)), max(90, int(h * scale))
+        small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
+        out = small
+        for fn in effects:
+            out = np.asarray(fn(out, item, t), dtype=np.uint8)
+        delta = out.astype(np.int16) - small.astype(np.int16)
+        delta = cv2.resize(delta.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        return PIL.Image.fromarray(
+            np.clip(arr.astype(np.float32) + delta, 0, 255).astype(np.uint8))
+
+    @staticmethod
+    def _effect_signature(item):
+        """Hashable snapshot of every setting that changes effect pixels."""
+        keys = (
+            'effect', 'effect_variation', 'effect_color_variation',
+            'effect_opacity', 'effect_glow', 'effect_timing',
+            'effect_start', 'effect_end', 'effect_selected_person',
+            'effect_yolo_locked', 'effect_selected_class',
+        )
+        sig = [tuple((k, repr(item.get(k))) for k in keys)]
+        for key in sorted(item):
+            if key.startswith(('effect_', 'thug_', '3d_text_', 'motion_track_',
+                               'sun_glare_', 'x_flare_', 'light_flash_',
+                               'canopy_', 'kb_', 'ken_burns_', 'filter_')):
+                value = item.get(key)
+                sig.append((key, id(value) if hasattr(value, 'shape') else repr(value)))
+        return tuple(sig)
+
     def update_global_preview(self):
         if not _MOVIEPY_LOADED:
             return
@@ -46,19 +102,45 @@ class PreviewMixin:
             self.preview_label.config(image='', text="● PLAYBACK  (No clip at this position)", fg="#333333")
             return
 
+        is_mobile = bool(getattr(self, '_fmt_is_mobile', False))
+        target_w = 540 if is_mobile else 960
+        target_h = 960 if is_mobile else 540
+        interactive = bool(getattr(self, '_interactive_mode', False))
+        # While playing/dragging, render at ~2/3 and upscale to the same
+        # display canvas. The visible size never changes; only internal work
+        # is reduced.
+        render_w = max(320, int(target_w * 0.5)) if interactive else target_w
+        render_h = max(180, int(target_h * 0.5)) if interactive else target_h
+        final_key = (
+            interactive,
+            self._preview_cache_key(
+                active_item, local_t, target_w, target_h, is_mobile),
+            self._effect_signature(active_item),
+            bool(getattr(self, '_mask_edit_active', False)),
+            bool(self._show_outline_var.get()),
+            bool(self._filter_global_enabled.get()),
+            self._filter_style.get(),
+        )
+        cached_final = self._preview_final_cache.get(final_key)
+        if cached_final is not None:
+            photo, disp_w, disp_h, off_x, off_y = cached_final
+            self.preview_img = photo
+            self.preview_label.config(image=photo, text="")
+            self._preview_disp_w, self._preview_disp_h = disp_w, disp_h
+            self._preview_offset_x, self._preview_offset_y = off_x, off_y
+            self._last_preview_done = time.time()
+            return
+
         try:
-            is_mobile = (self.format_var.get() == "mobile")
             # Always render at the final display canvas.  Interactive mode
             # trades a cached base frame for speed instead of visibly
             # shrinking the preview (which used to make the whole image
             # contract and re-expand while dragging).
-            target_w = 540 if is_mobile else 960
-            target_h = 960 if is_mobile else 540
             scale_val = active_item.get('scale', 1.0)
             text_3d_enabled = active_item.get('effect_3d_text_enabled', False)
 
             if active_item['type'] == 'title':
-                clip = self.build_finch_title_card(target_w, target_h, active_item, preview_mode=True)
+                clip = self.build_finch_title_card(render_w, render_h, active_item, preview_mode=True)
                 clip_dur = clip.duration
                 if active_item.get('text'):
                     t_start = active_item.get('text_start', 0.0)
@@ -68,14 +150,14 @@ class PreviewMixin:
                         lt_dur = t_end - t_start
                         lt_style = active_item.get('lt_style', 'News Headline')
                         if lt_style == 'News Headline':
-                            lt_layers = self.build_news_lower_third(active_item['text'], target_w, target_h, lt_dur, lt_dur)
+                            lt_layers = self.build_news_lower_third(active_item['text'], render_w, render_h, lt_dur, lt_dur)
                         elif lt_style == 'Purple Designer Box':
-                            lt_layers = self.build_designer_lower_third(active_item['text'], target_w, target_h, lt_dur, lt_dur)
+                            lt_layers = self.build_designer_lower_third(active_item['text'], render_w, render_h, lt_dur, lt_dur)
                         elif lt_style == 'Static Aurora Tile (Bracket)':
-                            lt_layers = self.build_tile_lower_third(active_item['text'], target_w, target_h, lt_dur, lt_dur)
+                            lt_layers = self.build_tile_lower_third(active_item['text'], render_w, render_h, lt_dur, lt_dur)
                         else:
-                            lt_layers = self.build_magical_lower_third(active_item['text'], target_w, target_h, lt_dur, lt_dur)
-                        comp = CompositeVideoClip([clip.set_duration(clip_dur)] + [l.set_start(0.0) for l in lt_layers], size=(target_w, target_h)).set_duration(clip_dur)
+                            lt_layers = self.build_magical_lower_third(active_item['text'], render_w, render_h, lt_dur, lt_dur)
+                        comp = CompositeVideoClip([clip.set_duration(clip_dur)] + [l.set_start(0.0) for l in lt_layers], size=(render_w, render_h)).set_duration(clip_dur)
                         frame_array = comp.get_frame(min(lt_t, comp.duration - 0.01))
                         comp.close()
                     else:
@@ -86,7 +168,7 @@ class PreviewMixin:
                 clip.close()
             else:
                 img = self._get_preview_base_image(
-                    active_item, local_t, target_w, target_h, is_mobile)
+                    active_item, local_t, render_w, render_h, is_mobile)
 
             if self._mask_edit_active or self._show_outline_var.get() or (active_item.get('effect') == 'gold_outline' and self.effect_global_enabled.get()):
                 if self._mask_edit_active or self._show_outline_var.get():
@@ -142,35 +224,36 @@ class PreviewMixin:
                 frame_arr = self.apply_thug_life_effect(frame_arr, active_item, local_t)
                 img = PIL.Image.fromarray(frame_arr)
 
-            film_burn_enabled = active_item.get('effect_film_burn_enabled', False)
-            if film_burn_enabled:
-                frame_arr = np.array(img)
-                frame_arr = self.apply_film_burn_effect(frame_arr, active_item, local_t)
-                img = PIL.Image.fromarray(frame_arr)
-
-            sun_glare_enabled = active_item.get('effect_sun_glare_enabled', False)
-            if sun_glare_enabled:
-                frame_arr = np.array(img)
-                frame_arr = self.apply_sun_glare_effect(frame_arr, active_item, local_t)
-                img = PIL.Image.fromarray(frame_arr)
-
-            x_flare_enabled = active_item.get('effect_x_flare_enabled', False)
-            if x_flare_enabled:
-                frame_arr = np.array(img)
-                frame_arr = self.apply_x_flare_effect(frame_arr, active_item, local_t)
-                img = PIL.Image.fromarray(frame_arr)
-
-            light_flash_enabled = active_item.get('effect_light_flash_enabled', False)
-            if light_flash_enabled:
-                frame_arr = np.array(img)
-                frame_arr = self.apply_light_flash_effect(frame_arr, active_item, local_t)
-                img = PIL.Image.fromarray(frame_arr)
-
-            canopy_enabled = active_item.get('effect_canopy_enabled', False)
-            if canopy_enabled:
-                frame_arr = np.array(img)
-                frame_arr = self.apply_canopy_effect(frame_arr, active_item, local_t)
-                img = PIL.Image.fromarray(frame_arr)
+            # Lighting overlays: use the lightweight renderers while playing
+            # or dragging, then the full-quality ones once the UI settles.
+            from .fast_effects import INTERACTIVE_EFFECTS, fast_all_overlays
+            interactive = bool(getattr(self, '_interactive_mode', False))
+            fast_kinds = []
+            full_fns = []
+            for enabled_key, full_fn, fast_key in (
+                ('effect_film_burn_enabled', self.apply_film_burn_effect, 'film'),
+                ('effect_sun_glare_enabled', self.apply_sun_glare_effect, 'sun'),
+                ('effect_x_flare_enabled', self.apply_x_flare_effect, 'xflare'),
+                ('effect_light_flash_enabled', self.apply_light_flash_effect, 'flash'),
+                ('effect_canopy_enabled', self.apply_canopy_effect, 'canopy'),
+            ):
+                if active_item.get(enabled_key, False):
+                    if interactive:
+                        fast_kinds.append(fast_key)
+                    else:
+                        full_fns.append(full_fn)
+            if fast_kinds:
+                if len(fast_kinds) > 1:
+                    img = PIL.Image.fromarray(self._apply_scaled_overlay(
+                        img, lambda fr, it, tt: fast_all_overlays(fr, it, tt, fast_kinds),
+                        active_item, local_t, scale=0.15))
+                else:
+                    img = PIL.Image.fromarray(self._apply_scaled_overlay(
+                        img, INTERACTIVE_EFFECTS[fast_kinds[0]],
+                        active_item, local_t, scale=0.15))
+            for fn in full_fns:
+                img = PIL.Image.fromarray(self._apply_scaled_overlay(
+                    img, fn, active_item, local_t, scale=0.34))
 
             # ── 3D TEXT TRACKING ──────────────────────────────────────────
             # Always applied on the final (already-zoomed/panned) frame, at a
@@ -235,10 +318,16 @@ class PreviewMixin:
 
             # ── TRANSITION BLENDING ──────────────────────────────────────────
             try:
-                img = self._apply_transition_blend(img, t, target_w, target_h)
+                img = self._apply_transition_blend(img, t, render_w, render_h)
             except Exception:
                 pass
             # ─────────────────────────────────────────────────────────────────
+
+            # Interactive frames were composed at reduced size; scale them
+            # back to the real canvas so the displayed image size never
+            # changes and click-to-frame mapping stays consistent.
+            if img.size != (target_w, target_h):
+                img = img.resize((target_w, target_h), PIL.Image.LANCZOS)
 
             # Cache full-res frame BEFORE thumbnailing — used by person click
             # detection so YOLO runs on the exact same frame the user sees.
@@ -256,7 +345,14 @@ class PreviewMixin:
 
             self.preview_img = ImageTk.PhotoImage(img)
             self.preview_label.config(image=self.preview_img, text="")
+            if len(self._preview_final_cache) >= self._preview_final_cache_max:
+                self._preview_final_cache.pop(next(iter(self._preview_final_cache)))
+            self._preview_final_cache[final_key] = (
+                self.preview_img, self._preview_disp_w, self._preview_disp_h,
+                self._preview_offset_x, self._preview_offset_y)
+            self._last_preview_done = time.time()
         except Exception as ex:
+            self._last_preview_done = time.time()
             print("PREVIEW ERROR:", ex)
             traceback.print_exc()
 
@@ -368,66 +464,65 @@ class PreviewMixin:
         if item.get('flip_v', False):
             base_img = base_img.transpose(PIL.Image.FLIP_TOP_BOTTOM)
 
-        base_clip = ImageClip(np.array(base_img))
+        # Fast path: do the fit/zoom/crop with Pillow instead of building a
+        # MoviePy ImageClip + CompositeVideoClip for every preview frame.
         if self.auto_rotate_var.get():
-            if target_w > target_h and base_clip.w < base_clip.h:
-                base_clip = self.safe_transform(base_clip, 90, False, False)
-            elif target_w < target_h and base_clip.w > base_clip.h:
-                base_clip = self.safe_transform(base_clip, -90, False, False)
+            if target_w > target_h and base_img.width < base_img.height:
+                base_img = base_img.rotate(-90, expand=True)
+            elif target_w < target_h and base_img.width > base_img.height:
+                base_img = base_img.rotate(90, expand=True)
 
-        if self.smart_fill_var.get():
-            base_sf = max(target_w / base_clip.w, target_h / base_clip.h) * scale_val
-        else:
-            base_sf = min(target_w / base_clip.w, target_h / base_clip.h) * scale_val
-
-        ken_burns = item.get('ken_burns_enabled', False)
         clip_dur = max(self._item_duration(item), 0.01)
+        ken_burns = item.get('ken_burns_enabled', False)
+        cover = self.smart_fill_var.get() or ken_burns
+        base_sf = (max if cover else min)(target_w / base_img.width,
+                                          target_h / base_img.height) * scale_val
         if ken_burns:
             t_prog = min(local_t / clip_dur, 1.0)
-            kb_zoom_in = float(item.get('ken_burns_zoom_in', 1.0))
-            kb_zoom_out = float(item.get('ken_burns_zoom_out', 1.3))
-            kb_pan_x = float(item.get('ken_burns_pan_x', 0.0))
-            kb_pan_y = float(item.get('ken_burns_pan_y', 0.0))
-            zoom = kb_zoom_in + (kb_zoom_out - kb_zoom_in) * t_prog
-            # Ken Burns must COVER the canvas even when Smart Fill is off;
-            # starting from the letterbox scale left up to 80% of the frame
-            # black and cropped outside the resized image.
-            cover_sf = max(target_w / base_clip.w, target_h / base_clip.h) * scale_val
-            total_sf = cover_sf * zoom
-            new_w = int(round(base_clip.w * total_sf))
-            new_h = int(round(base_clip.h * total_sf))
-            overscan_x = max(0, (new_w - target_w) / 2.0)
-            overscan_y = max(0, (new_h - target_h) / 2.0)
-            offset_x = max(-overscan_x, min(overscan_x, kb_pan_x * overscan_x * t_prog))
-            offset_y = max(-overscan_y, min(overscan_y, kb_pan_y * overscan_y * t_prog))
-            cx = new_w / 2 + offset_x
-            cy = new_h / 2 + offset_y
-            base_clip = base_clip.fx(vfx.resize, total_sf).fx(vfx.crop, x_center=cx, y_center=cy, width=target_w, height=target_h)
-        elif self.smart_fill_var.get():
-            new_w = int(base_clip.w * base_sf)
-            new_h = int(base_clip.h * base_sf)
-            base_clip = base_clip.fx(vfx.resize, base_sf).fx(vfx.crop, x_center=new_w/2, y_center=new_h/2, width=target_w, height=target_h)
+            zoom = (float(item.get('ken_burns_zoom_in', 1.0))
+                    + (float(item.get('ken_burns_zoom_out', 1.3))
+                       - float(item.get('ken_burns_zoom_in', 1.0))) * t_prog)
+            total_sf = base_sf * zoom
         else:
-            base_clip = base_clip.fx(vfx.resize, base_sf)
+            t_prog = 0.0
+            total_sf = base_sf
 
-        vlayers = [ColorClip(size=(target_w, target_h), color=(0, 0, 0)).set_duration(clip_dur), base_clip.set_position("center")]
-        if item.get('text'):
-            t_start = item.get('text_start', 0.0)
-            t_end = item.get('text_end', 3.0)
-            if t_start <= local_t <= t_end:
-                lt_dur = t_end - t_start
-                lt_style = item.get('lt_style', 'Static Aurora Tile (Bracket)')
-                if lt_style == 'Purple Designer Box':
-                    lt_layers = self.build_designer_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
-                elif lt_style == 'Static Aurora Tile (Bracket)':
-                    lt_layers = self.build_tile_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
-                else:
-                    lt_layers = self.build_magical_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
-                vlayers.extend([l.set_start(0.0) for l in lt_layers])
-        comp = CompositeVideoClip(vlayers, size=(target_w, target_h))
-        comp_dur = comp.duration if comp.duration is not None else clip_dur
-        frame_array = comp.get_frame(min(max(0, local_t), max(0.01, comp_dur) - 0.01))
-        img = PIL.Image.fromarray(frame_array)
-        comp.close()
-        base_clip.close()
+        new_w = max(1, int(round(base_img.width * total_sf)))
+        new_h = max(1, int(round(base_img.height * total_sf)))
+        resized = base_img.resize((new_w, new_h), PIL.Image.LANCZOS)
+        if cover:
+            if ken_burns:
+                overscan_x = max(0, (new_w - target_w) / 2.0)
+                overscan_y = max(0, (new_h - target_h) / 2.0)
+                ox = max(-overscan_x, min(overscan_x,
+                         float(item.get('ken_burns_pan_x', 0.0)) * overscan_x * t_prog))
+                oy = max(-overscan_y, min(overscan_y,
+                         float(item.get('ken_burns_pan_y', 0.0)) * overscan_y * t_prog))
+                cx, cy = new_w / 2 + ox, new_h / 2 + oy
+            else:
+                cx, cy = new_w / 2, new_h / 2
+            left = max(0, min(new_w - target_w, int(round(cx - target_w / 2))))
+            top = max(0, min(new_h - target_h, int(round(cy - target_h / 2))))
+            img = resized.crop((left, top, left + target_w, top + target_h))
+        else:
+            img = PIL.Image.new("RGB", (target_w, target_h), (0, 0, 0))
+            img.paste(resized, ((target_w - new_w) // 2, (target_h - new_h) // 2))
+
+        # Lower thirds are composited with MoviePy only while actually shown.
+        if item.get('text') and item.get('text_start', 0.0) <= local_t <= item.get('text_end', 3.0):
+            lt_dur = max(0.1, item.get('text_end', 3.0) - item.get('text_start', 0.0))
+            lt_style = item.get('lt_style', 'Static Aurora Tile (Bracket)')
+            if lt_style == 'Purple Designer Box':
+                lt_layers = self.build_designer_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
+            elif lt_style == 'Static Aurora Tile (Bracket)':
+                lt_layers = self.build_tile_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
+            else:
+                lt_layers = self.build_magical_lower_third(item['text'], target_w, target_h, lt_dur, lt_dur)
+            base_clip = ImageClip(np.array(img)).set_duration(clip_dur)
+            vlayers = [base_clip] + [l.set_start(0.0) for l in lt_layers]
+            comp = CompositeVideoClip(vlayers, size=(target_w, target_h))
+            frame_array = comp.get_frame(min(max(0, local_t), max(0.01, clip_dur) - 0.01))
+            img = PIL.Image.fromarray(frame_array)
+            comp.close()
+            base_clip.close()
         return img
