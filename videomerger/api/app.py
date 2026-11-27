@@ -26,6 +26,7 @@ from PIL import Image
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
 from ..audio import detect_silence, mix_audio
@@ -201,6 +202,16 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Optional drop-in frontend. When a frontend build is copied into ``web/``
+    # it is served at ``/`` (with its assets under ``/static``). The API routes
+    # below are unaffected, so the colleague's build can simply replace web/.
+    web_dir = ROOT / "web"
+    if (web_dir / "index.html").is_file():
+        app.mount("/static", StaticFiles(directory=web_dir), name="static")
+    gifs_dir = ROOT / "effect_gifs"
+    if gifs_dir.is_dir():
+        app.mount("/gifs", StaticFiles(directory=gifs_dir), name="gifs")
+
     @app.exception_handler(KeyError)
     async def _key_error(_request: Request, exc: KeyError):
         return JSONResponse(status_code=404, content={"detail": str(exc)})
@@ -217,7 +228,10 @@ def create_app() -> FastAPI:
     # service / catalog
     # ------------------------------------------------------------------
     @app.get("/", tags=["service"])
-    def root() -> dict[str, Any]:
+    def root():
+        index = ROOT / "web" / "index.html"
+        if index.is_file():
+            return FileResponse(index)
         return {
             "service": "videomerger",
             "version": __version__,

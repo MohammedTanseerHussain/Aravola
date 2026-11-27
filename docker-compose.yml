@@ -1,0 +1,16 @@
+services:
+  videomerger:
+    build: .
+    image: videomerger-api:latest
+    container_name: videomerger-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      FFMPEG_BINARY: /usr/bin/ffmpeg
+      FFPROBE_BINARY: /usr/bin/ffprobe
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./uploads:/app/uploads
+      - ./output:/app/output
+      - ./web:/app/web

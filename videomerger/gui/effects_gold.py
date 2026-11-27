@@ -535,6 +535,370 @@ class EffectsGoldMixin:
 
         return np.clip(combined, 0, 255).astype(np.uint8)
 
+    def _create_cinematic_angel_aura(
+        self, frame, mask, color_inner, color_outer,
+        opacity, glow, time_factor
+    ):
+        h, w = frame.shape[:2]
+
+        strength = float(np.clip(
+            opacity * glow * time_factor, 0.0, 2.0
+        ))
+
+        if strength <= 0:
+            return frame
+
+        m = np.clip(
+            np.nan_to_num(np.asarray(mask, dtype=np.float32)),
+            0.0, 1.0
+        )
+
+        if m.shape != (h, w):
+            m = cv2.resize(m, (w, h))
+
+        binary = (m >= 0.5).astype(np.uint8)
+
+        if not binary.any() or binary.all():
+            return frame
+
+        scale = max(0.5, min(3.0, min(h, w) / 720.0))
+
+        # True distance from the subject boundary.
+        inside = cv2.distanceTransform(
+            binary, cv2.DIST_L2, 5
+        )
+
+        outside = cv2.distanceTransform(
+            1 - binary, cv2.DIST_L2, 5
+        )
+
+        distance = np.maximum(
+            inside + outside - 0.5, 0.0
+        )
+
+        def falloff(radius):
+            radius = max(0.5, radius * scale)
+            return np.exp(
+                -0.5 * (distance / radius) ** 2
+            ).astype(np.float32)
+
+        # Preserve the subject's original appearance.
+        exterior = 1.0 - m
+        edge_wrap = exterior + m * 0.35
+
+        # Layer 1: fine white-gold luminous core.
+        core = falloff(0.9) * edge_wrap
+
+        # Layer 2: rich golden rim.
+        rim = falloff(2.8) * edge_wrap
+
+        # Layer 3: soft golden bloom.
+        bloom = falloff(8.0) * exterior
+
+        # Layer 4: atmospheric angelic aura.
+        aura = falloff(24.0) * exterior
+
+        # Layer 5: subtle ambient light spill.
+        ambient = falloff(48.0) * exterior
+
+        gold = np.asarray(
+            color_inner, dtype=np.float32
+        ) / 255.0
+
+        amber = np.asarray(
+            color_outer, dtype=np.float32
+        ) / 255.0
+
+        white_gold = gold * 0.25 + 0.75
+
+        result = frame.astype(np.float32)
+
+        layers = (
+            (ambient, amber, 18.0),
+            (aura, amber, 65.0),
+            (bloom, gold, 115.0),
+            (rim, gold, 160.0),
+            (core, white_gold, 230.0),
+        )
+
+        for field, color, intensity in layers:
+            result += (
+                field[..., None]
+                * color.reshape(1, 1, 3)
+                * intensity
+                * strength
+            )
+
+        return np.clip(
+            result, 0, 255
+        ).astype(np.uint8)
+
+
+    # PATCH44_CINEMATIC_AURA
+    def _p44_render_aura(
+        self, frame, mask, color_inner, color_outer,
+        opacity, glow, time_factor, preset, t
+    ):
+        h, w = frame.shape[:2]
+
+        strength = float(np.clip(
+            opacity * glow * time_factor, 0.0, 1.5
+        ))
+
+        if strength <= 0 or h == 0 or w == 0:
+            return frame
+
+        m = np.clip(
+            np.nan_to_num(
+                np.asarray(mask, dtype=np.float32)
+            ), 0.0, 1.0
+        )
+
+        if m.shape != (h, w):
+            m = cv2.resize(
+                m, (w, h),
+                interpolation=cv2.INTER_LINEAR
+            )
+
+        binary = (m >= 0.5).astype(np.uint8)
+
+        if not binary.any() or binary.all():
+            return frame
+
+        scale = max(
+            0.5, min(3.0, min(h, w) / 720.0)
+        )
+
+        # Width, bloom, atmosphere, core, animation
+        styles = {
+            "Royal Cinematic": (
+                1.0, 7.0, 20.0, 0.85, 0.0
+            ),
+            "Divine Angel": (
+                1.2, 11.0, 32.0, 1.0, 0.0
+            ),
+            "Celestial Energy": (
+                1.1, 9.0, 25.0, 0.9, 0.32
+            ),
+            "Golden Inferno": (
+                1.5, 12.0, 34.0, 0.8, 0.22
+            )
+        }
+
+        width, bloom_r, aura_r, core_gain, motion = (
+            styles.get(preset, styles["Royal Cinematic"])
+        )
+
+        # Process only the subject's surrounding region.
+        x, y, bw, bh = cv2.boundingRect(binary)
+
+        pad = int(aura_r * scale * 4 + 8)
+
+        x0 = max(0, x - pad)
+        y0 = max(0, y - pad)
+        x1 = min(w, x + bw + pad)
+        y1 = min(h, y + bh + pad)
+
+        b = binary[y0:y1, x0:x1]
+        alpha = m[y0:y1, x0:x1]
+
+        rh, rw = b.shape
+
+        inside = cv2.distanceTransform(
+            b, cv2.DIST_L2, 5
+        )
+
+        outside = cv2.distanceTransform(
+            1 - b, cv2.DIST_L2, 5
+        )
+
+        distance = np.maximum(
+            inside + outside - 0.5, 0.0
+        )
+
+        def falloff(radius):
+            radius = max(0.5, radius * scale)
+            return np.exp(
+                -0.5 * (distance / radius) ** 2
+            ).astype(np.float32)
+
+        exterior = 1.0 - alpha
+
+        # Keep the subject's original interior visible.
+        edge_wrap = exterior + alpha * 0.28
+
+        gold = np.asarray(
+            color_inner, dtype=np.float32
+        ) / 255.0
+
+        amber = np.asarray(
+            color_outer, dtype=np.float32
+        ) / 255.0
+
+        if preset == "Divine Angel":
+            gold = gold * 0.55 + 0.45
+
+        elif preset == "Golden Inferno":
+            gold = np.array(
+                [1.0, 0.68, 0.16],
+                dtype=np.float32
+            )
+            amber = np.array(
+                [1.0, 0.30, 0.025],
+                dtype=np.float32
+            )
+
+        white_gold = gold * 0.25 + 0.75
+
+        core = falloff(0.85 * width) * edge_wrap
+        rim = falloff(2.2 * width) * edge_wrap
+        bloom = falloff(bloom_r) * exterior
+        aura = falloff(aura_r) * exterior
+
+        ambient = (
+            falloff(aura_r * 1.65) * exterior
+        )
+
+        # Deterministic time-based energy.
+        # No random per-frame flicker.
+        if motion > 0:
+            yy = np.arange(
+                rh, dtype=np.float32
+            )[:, None]
+
+            xx = np.arange(
+                rw, dtype=np.float32
+            )[None, :]
+
+            phase = (
+                xx * 0.045 / scale
+                + yy * 0.032 / scale
+                - float(t) * 3.0
+            )
+
+            wave = (
+                0.5 + 0.5 * np.sin(phase)
+            ) ** 3
+
+            modulation = 1.0 + motion * wave
+
+            rim *= modulation
+            core *= modulation
+
+        light = np.zeros(
+            (rh, rw, 3), dtype=np.float32
+        )
+
+        layers = (
+            (ambient, amber, 0.08),
+            (aura, amber, 0.24),
+            (bloom, gold, 0.55),
+            (rim, gold, 0.95),
+            (core, white_gold, 1.35 * core_gain)
+        )
+
+        for field, color, gain in layers:
+            light += (
+                field[..., None]
+                * color.reshape(1, 1, 3)
+                * gain
+                * strength
+            )
+
+        # Small deterministic sparks for energy presets.
+        if preset in (
+            "Celestial Energy", "Golden Inferno"
+        ):
+            spark_map = np.zeros(
+                (rh, rw), dtype=np.float32
+            )
+
+            rng = np.random.default_rng(4401)
+
+            count = (
+                22 if preset == "Celestial Energy"
+                else 34
+            )
+
+            for _ in range(count):
+                px = float(rng.random())
+                py = float(rng.random())
+                speed = float(rng.uniform(0.05, 0.15))
+                offset = float(rng.random())
+
+                life = (
+                    float(t) * speed + offset
+                ) % 1.0
+
+                sx = int(px * max(1, rw - 1))
+                sy = int(
+                    ((py - life * 0.25) % 1.0)
+                    * max(1, rh - 1)
+                )
+
+                # Keep sparks outside and close
+                # to the verified subject mask.
+                d = outside[sy, sx]
+
+                if (
+                    b[sy, sx] == 0
+                    and 4 * scale < d
+                    and d < aura_r * scale * 1.5
+                ):
+                    fade = float(
+                        np.sin(np.pi * life) ** 2
+                    )
+
+                    radius = max(
+                        1, int(round(scale))
+                    )
+
+                    cv2.circle(
+                        spark_map,
+                        (sx, sy),
+                        radius,
+                        fade,
+                        -1
+                    )
+
+            spark_map = cv2.GaussianBlur(
+                spark_map, (0, 0),
+                sigmaX=max(0.6, scale)
+            )
+
+            light += (
+                spark_map[..., None]
+                * white_gold.reshape(1, 1, 3)
+                * strength * 0.85
+                * exterior[..., None]
+            )
+
+        # Soft highlight compression instead of
+        # hard additive clipping.
+        emission = 1.0 - np.exp(
+            -np.maximum(light, 0.0)
+        )
+
+        source = (
+            frame[y0:y1, x0:x1]
+            .astype(np.float32) / 255.0
+        )
+
+        # Screen-style light compositing.
+        combined = (
+            source + (1.0 - source) * emission
+        )
+
+        result = frame.copy()
+
+        result[y0:y1, x0:x1] = (
+            np.clip(
+                combined * 255.0, 0, 255
+            ).astype(np.uint8)
+        )
+
+        return result
+
     def apply_dreamy_angel_effect(self, frame, item, t):
         if item.get('effect', 'none') != 'gold_outline':
             return frame
@@ -597,7 +961,11 @@ class EffectsGoldMixin:
         palette_entry = self.COLOR_PALETTE.get(color_name, ((255, 200, 50), (200, 140, 20)))
         color_inner, color_outer = palette_entry
 
-        if variation == 'ethereal':
+        if variation in ('Royal Cinematic', 'Divine Angel', 'Celestial Energy', 'Golden Inferno'):
+            result = self._p44_render_aura(frame, mask, color_inner, color_outer, opacity, glow, time_factor, variation, t)
+        elif variation in ('ethereal', 'Classic Gold'):
+            result = self._create_cinematic_angel_aura(frame, mask, color_inner, color_outer, opacity, glow, time_factor)
+        elif variation == 'ethereal_legacy':
             result = self._create_god_ray_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)
         elif variation == 'neon':
             result = self._create_ethereal_effect(frame, mask, color_inner, color_outer, opacity, glow, time_factor, original_mask)

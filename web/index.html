@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aravola Video Studio — Demo</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:#0e0f13; color:#e9e9ef; }
+    header { padding:22px 28px; border-bottom:1px solid #24262e; background:#15171d; }
+    h1 { margin:0 0 4px; font-size:22px; }
+    .muted { color:#9aa0ad; }
+    main { padding:24px 28px; max-width:1200px; margin:auto; }
+    .links a { display:inline-block; margin:0 10px 10px 0; padding:8px 14px; border-radius:8px;
+               background:#2b6cb0; color:#fff; text-decoration:none; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px; margin-top:18px; }
+    .card { background:#181a21; border:1px solid #24262e; border-radius:10px; overflow:hidden; }
+    .card img { width:100%; display:block; background:#000; }
+    .card div { padding:8px 10px; font-size:12px; color:#c9ced9; }
+    #status { font-weight:600; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Aravola Video Studio</h1>
+    <div class="muted">Headless API demo — <span id="status">checking health…</span></div>
+  </header>
+  <main>
+    <div class="links">
+      <a href="/docs">API docs (Swagger)</a>
+      <a href="/openapi.json">OpenAPI JSON</a>
+      <a href="/api/capabilities">Capabilities</a>
+    </div>
+    <h2>Effect showcase</h2>
+    <div class="grid" id="gallery"></div>
+    <p class="muted" style="margin-top:24px">
+      Replace this folder with the frontend build — the API serves <code>web/index.html</code>
+      at <code>/</code> and everything else under <code>/static/</code>.
+    </p>
+  </main>
+  <script>
+    const gifs = [
+      'gold_outline.gif','thug_life.gif','film_burn.gif','sun_glare.gif',
+      'sun_glare_golden_hour.gif','x_flare.gif','light_flash.gif','canopy.gif',
+      '3d_text_tracking.gif','motion_track.gif','ken_burns.gif',
+      'filters/filter_cinematic_warm.gif','filters/filter_golden_hour.gif',
+      'filters/filter_vintage_film.gif','filters/filter_vintage_cam.gif',
+      'filters/filter_bw_memories.gif','filters/filter_teal_orange.gif',
+      'filters/filter_bleach_bypass.gif','filters/filter_cold_blue.gif',
+      'filters/filter_desaturated.gif','filters/filter_high_contrast.gif'
+    ];
+    const gallery = document.getElementById('gallery');
+    for (const g of gifs) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const img = document.createElement('img');
+      img.src = '/gifs/' + g;
+      img.alt = g;
+      img.loading = 'lazy';
+      const label = document.createElement('div');
+      label.textContent = g.replace('.gif','').replace('filters/','');
+      card.appendChild(img); card.appendChild(label); gallery.appendChild(card);
+    }
+    fetch('/api/health').then(r => r.json()).then(d => {
+      document.getElementById('status').textContent = d.status + ' · v' + d.version;
+    }).catch(() => {
+      document.getElementById('status').textContent = 'API unreachable';
+    });
+  </script>
+</body>
+</html>
