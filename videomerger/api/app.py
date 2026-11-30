@@ -803,6 +803,25 @@ def create_app() -> FastAPI:
         faces = detect_faces(frame)
         return {"faces": [list(face) for face in faces], "largest": list(max(faces, key=lambda b: b[2] * b[3])) if faces else None}
 
+    # ------------------------------------------------------------------
+    # frontend fallback (must be last so API routes take precedence)
+    # ------------------------------------------------------------------
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def frontend_fallback(full_path: str):
+        """Serve the frontend for unknown paths (SPA client-side routes).
+
+        When the colleague's frontend build is copied into ``web/``, deep
+        links like ``/editor/123`` still load ``index.html``. API, docs and
+        mounted asset paths are left alone so real 404s stay 404s.
+        """
+        index = ROOT / "web" / "index.html"
+        if not index.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        head = full_path.split("/", 1)[0]
+        if head in {"api", "docs", "redoc", "openapi.json", "gifs", "static", "health"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(index)
+
     return app
 
 
