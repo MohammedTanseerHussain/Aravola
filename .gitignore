@@ -42,3 +42,9 @@ archive/temp/
 assets/models/sam2.1_hiera_small.pt
 assets/models/osnet_x0_25_msmt17.pth
 assets/models/yolov8m-seg.pt
+
+# Secrets / local tunnel credentials (never commit these).
+.env
+.env.*
+tunnel-token.txt
+

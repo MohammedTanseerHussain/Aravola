@@ -98,6 +98,44 @@ directly — only 443 through the reverse proxy.
 If step 5 fails, the usual causes are: router forward wrong, DDNS not updated,
 ISP CGNAT, or certificate not attached to the reverse proxy.
 
+### Alternative: permanent public link with your own domain and NO port forwarding
+
+Use a Cloudflare Named Tunnel. The NAS still hosts everything; a `cloudflared`
+container opens an outbound connection to Cloudflare, so no router changes and
+no inbound ports are needed. Cloudflare also provides the HTTPS certificate.
+
+1. **Cloudflare account** — sign up free at <https://dash.cloudflare.com/sign-up>.
+2. **Add your GoDaddy domain** to Cloudflare (free plan) → choose the **Free** plan →
+   Cloudflare scans existing DNS records.
+3. **Change nameservers at GoDaddy** to the two nameservers Cloudflare gives you.
+   Wait for Cloudflare to show "Active" (can take a few hours).
+4. **Create a tunnel** — Cloudflare dashboard → **Zero Trust** → **Networks → Tunnels**
+   → Create a tunnel → **Cloudflared** → name it `aravola` → copy the token
+   shown in the Docker command (the long `eyJ...` string).
+5. **Public hostname** on that tunnel:
+   - Subdomain: `demo`
+   - Domain: your GoDaddy domain
+   - Service: **HTTP**, URL `videomerger:8000` (or `192.168.1.100:8000`)
+6. **On the NAS**, in `/volume1/docker/videomerger`, create `.env` containing:
+   ```
+   TUNNEL_TOKEN=eyJ...your_token_here
+   ```
+   (Keep this secret — never paste it in chat or commit it; `.gitignore` excludes it.)
+7. Start the tunnel container:
+   ```bash
+   cd /volume1/docker/videomerger
+   sudo docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d
+   sudo docker compose logs -f cloudflared
+   ```
+   Wait until the log says `Registered tunnel connection`.
+8. Share `https://demo.yourdomain.com/`. To verify from outside, use a phone on
+   mobile data. No DDNS, reverse proxy, port forward or Let's Encrypt needed.
+
+To stop the tunnel later:
+```bash
+sudo docker compose -f docker-compose.yml -f docker-compose.tunnel.yml down
+```
+
 Demo links:
 
 - <https://yourname.synology.me/> — demo/frontend

@@ -1,0 +1,12 @@
+# Cloudflare Named Tunnel overlay for the Aravola demo.
+# Requires a tunnel token in the TUNNEL_TOKEN environment variable (see DEPLOY.md).
+# Use together with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: aravola-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+    depends_on:
+      - videomerger
