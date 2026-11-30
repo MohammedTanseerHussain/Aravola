@@ -58,6 +58,8 @@ so frontend and media changes survive container rebuilds.
 
 ## Synology NAS (DSM 7 + Container Manager)
 
+A one-shot installer is provided as `deploy_synology.sh` (see below).
+
 1. Create `/volume1/docker/videomerger` and copy this project there (exclude
    `.venvvideo`, `__pycache__`, caches, and `effect_gifs.zip`).
 2. SSH into the NAS:
@@ -68,14 +70,33 @@ so frontend and media changes survive container rebuilds.
    curl http://127.0.0.1:8000/health
    ```
 
-3. DDNS: **Control Panel → External Access → DDNS** → e.g. `yourname.synology.me`.
-4. TLS: **Security → Certificate → Let's Encrypt** for that hostname.
-5. Reverse proxy: **Login Portal → Advanced → Reverse Proxy → Create**
-   - Source: HTTPS, `yourname.synology.me`, 443
-   - Destination: HTTP, `127.0.0.1`, 8000
-   - No path prefix (all API routes are absolute).
-6. Router: forward WAN 443 → NAS 443. Do **not** expose port 8000 directly
-   (CORS is open and there is no authentication).
+### Permanent public link (DDNS + HTTPS + reverse proxy)
+
+Do these in DSM after the container is running. Do **not** expose port 8000
+directly — only 443 through the reverse proxy.
+
+1. **DDNS** — Control Panel → External Access → DDNS → Add:
+   - Provider: Synology (`synology.me`)
+   - Hostname: e.g. `aravola-demo.synology.me`
+   - It must show a green/connected status. If it cannot update, your ISP may
+     use CGNAT and you need the Cloudflare Tunnel alternative instead.
+2. **Certificate** — Security → Certificate → Let's Encrypt → Add:
+   - Domain name: the exact DDNS hostname from step 1
+   - Set it as the **default certificate** if asked.
+3. **Reverse proxy** — Login Portal (or Control Panel) → Advanced → Reverse Proxy → Create:
+   - Source: HTTPS, `aravola-demo.synology.me`, port `443`
+   - Destination: HTTP, `127.0.0.1`, port `8000`
+   - No path prefix (all API routes are absolute like `/api/...`).
+   - Advanced → Headers: enable **WebSocket** if available (not required).
+4. **Router port forward** — log in to your router (e.g. `192.168.1.1`):
+   - WAN/External port **443** → internal IP **192.168.1.100** port **443** (TCP)
+   - Do not forward 8000, 5000 or 5001.
+   - If your ISP blocks 443/CGNAT, use a Cloudflare Tunnel instead.
+5. **Test from outside your LAN** — on a phone with mobile data (Wi‑Fi off):
+   `https://aravola-demo.synology.me/` and `https://aravola-demo.synology.me/health`
+
+If step 5 fails, the usual causes are: router forward wrong, DDNS not updated,
+ISP CGNAT, or certificate not attached to the reverse proxy.
 
 Demo links:
 
