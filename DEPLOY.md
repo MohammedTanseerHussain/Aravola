@@ -20,17 +20,28 @@ Open:
 - API docs: <http://localhost:8000/docs>
 - Health: <http://localhost:8000/health>
 
+## Temporary browser UI (no frontend build needed yet)
+
+`web/index.html` is a working demo app, not just a gallery. Anyone with the link
+can: upload a video, pick one of the 11 effects (with its real parameters),
+scrub a preview, render an MP4, and download it. Each browser gets its own
+project stored in that browser's local storage, so multiple people can use the
+same link without sharing projects.
+
+The API mounts `web/` at `/static`, serves `index.html` at `/`, and the effect
+showcase GIFs at `/gifs/`.
+
 ## Frontend hand-off
 
-When the frontend build arrives, copy its contents into `web/`:
+When the real frontend build arrives, replace the contents of `web/` with it:
 
 ```
 web/index.html          <- entry page (served at /)
 web/assets/...          <- served at /static/assets/...
 ```
 
-The API mounts the folder at `/static` and serves `index.html` at `/` when present.
-No API code changes are needed. The effect showcase GIFs are served at `/gifs/`.
+No API code changes are needed. Keep CORS/route base paths the same (the API
+uses absolute `/api/...` routes).
 
 ## Docker
 

@@ -1,72 +1,188 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Aravola Video Studio — Demo</title>
-  <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    body { margin:0; font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:#0e0f13; color:#e9e9ef; }
-    header { padding:22px 28px; border-bottom:1px solid #24262e; background:#15171d; }
-    h1 { margin:0 0 4px; font-size:22px; }
-    .muted { color:#9aa0ad; }
-    main { padding:24px 28px; max-width:1200px; margin:auto; }
-    .links a { display:inline-block; margin:0 10px 10px 0; padding:8px 14px; border-radius:8px;
-               background:#2b6cb0; color:#fff; text-decoration:none; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px; margin-top:18px; }
-    .card { background:#181a21; border:1px solid #24262e; border-radius:10px; overflow:hidden; }
-    .card img { width:100%; display:block; background:#000; }
-    .card div { padding:8px 10px; font-size:12px; color:#c9ced9; }
-    #status { font-weight:600; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aravola Video Studio — Demo</title>
+<style>
+:root{color-scheme:dark;--bg:#0e0f13;--panel:#171920;--line:#282b36;--accent:#e8b64c;--text:#e9e9ef;--dim:#9aa0ad;--ok:#4ade80;--bad:#f87171}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 24px;border-bottom:1px solid var(--line);background:#15171d}
+header h1{margin:0;font-size:19px}
+.muted{color:var(--dim);font-size:12px}
+#status{font-weight:600}
+main{max-width:1180px;margin:auto;padding:22px 24px 60px}
+.row{display:flex;gap:18px;flex-wrap:wrap}
+.col{flex:1 1 340px;min-width:300px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.card h2{margin:0 0 12px;font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--accent)}
+button{font:inherit;border:0;border-radius:8px;padding:9px 13px;background:#2f6fdb;color:#fff;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:#2a2d38}
+input[type=file],select{width:100%;padding:8px;margin:6px 0;background:#22242d;color:var(--text);border:1px solid var(--line);border-radius:8px}
+input[type=range]{width:100%}
+label{display:block;margin:8px 0 2px;color:var(--dim);font-size:12px}
+#preview{width:100%;border-radius:8px;background:#000;display:block}
+.effects{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+.effect{border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer;background:#1d2029;text-align:left;color:var(--text);padding:0}
+.effect.sel{border-color:var(--accent);box-shadow:0 0 0 2px rgba(232,182,76,.25)}
+.effect img{width:100%;height:82px;object-fit:cover;display:block;background:#000}
+.effect span{display:block;padding:6px 8px;font-size:11px}
+#log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;color:#c8cdd8;max-height:180px;overflow:auto}
+.bar{height:8px;background:#282b36;border-radius:6px;overflow:hidden;margin:8px 0}
+.bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+a.btn{display:inline-block;padding:9px 13px;border-radius:8px;background:#1f7a4d;color:#fff;text-decoration:none}
+.tip{font-size:12px;color:var(--dim);margin-top:10px}
+</style>
 </head>
 <body>
-  <header>
-    <h1>Aravola Video Studio</h1>
-    <div class="muted">Headless API demo — <span id="status">checking health…</span></div>
-  </header>
-  <main>
-    <div class="links">
-      <a href="/docs">API docs (Swagger)</a>
-      <a href="/openapi.json">OpenAPI JSON</a>
-      <a href="/api/capabilities">Capabilities</a>
+<header>
+  <h1>Aravola Video Studio <span class="muted">— demo</span></h1>
+  <div class="muted"><span id="status">checking…</span> · <a href="/docs" style="color:#8ab4ff">API</a></div>
+</header>
+<main>
+  <div class="row">
+    <div class="col">
+      <div class="card">
+        <h2>1 · Upload a video</h2>
+        <input type="file" id="file" accept="video/*,image/*">
+        <button id="upload" disabled>Upload &amp; prepare</button>
+        <div class="tip">Your file stays on this server in <code>uploads/</code>. Each browser gets its own project.</div>
+      </div>
+      <div class="card">
+        <h2>2 · Choose an effect</h2>
+        <div class="effects" id="effects"></div>
+        <div id="params"></div>
+      </div>
     </div>
-    <h2>Effect showcase</h2>
-    <div class="grid" id="gallery"></div>
-    <p class="muted" style="margin-top:24px">
-      Replace this folder with the frontend build — the API serves <code>web/index.html</code>
-      at <code>/</code> and everything else under <code>/static/</code>.
-    </p>
-  </main>
-  <script>
-    const gifs = [
-      'gold_outline.gif','thug_life.gif','film_burn.gif','sun_glare.gif',
-      'sun_glare_golden_hour.gif','x_flare.gif','light_flash.gif','canopy.gif',
-      '3d_text_tracking.gif','motion_track.gif','ken_burns.gif',
-      'filters/filter_cinematic_warm.gif','filters/filter_golden_hour.gif',
-      'filters/filter_vintage_film.gif','filters/filter_vintage_cam.gif',
-      'filters/filter_bw_memories.gif','filters/filter_teal_orange.gif',
-      'filters/filter_bleach_bypass.gif','filters/filter_cold_blue.gif',
-      'filters/filter_desaturated.gif','filters/filter_high_contrast.gif'
-    ];
-    const gallery = document.getElementById('gallery');
-    for (const g of gifs) {
-      const card = document.createElement('div');
-      card.className = 'card';
-      const img = document.createElement('img');
-      img.src = '/gifs/' + g;
-      img.alt = g;
-      img.loading = 'lazy';
-      const label = document.createElement('div');
-      label.textContent = g.replace('.gif','').replace('filters/','');
-      card.appendChild(img); card.appendChild(label); gallery.appendChild(card);
-    }
-    fetch('/api/health').then(r => r.json()).then(d => {
-      document.getElementById('status').textContent = d.status + ' · v' + d.version;
-    }).catch(() => {
-      document.getElementById('status').textContent = 'API unreachable';
+    <div class="col">
+      <div class="card">
+        <h2>3 · Preview</h2>
+        <img id="preview" alt="preview will appear here">
+        <label>Time (seconds) <span id="tval">0.0</span></label>
+        <input type="range" id="time" min="0" max="5" step="0.1" value="0">
+        <button id="refresh" class="ghost" disabled>Refresh preview</button>
+      </div>
+      <div class="card">
+        <h2>4 · Export</h2>
+        <button id="export" disabled>Render MP4</button>
+        <div class="bar"><i id="progress"></i></div>
+        <div id="result"></div>
+        <div class="muted" id="log"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const state = { project: null, clip: null, path: null, effect: null, duration: 5, job: null };
+const gifs = {
+  color_filter:'filter_cinematic_warm.gif', film_burn:'film_burn.gif', sun_glare:'sun_glare.gif',
+  x_flare:'x_flare.gif', light_flash:'light_flash.gif', canopy:'canopy.gif',
+  ken_burns:'ken_burns.gif', gold_outline:'gold_outline.gif', thug_life:'thug_life.gif',
+  three_d_text:'3d_text_tracking.gif', motion_track:'motion_track.gif'
+};
+const log = m => { $('log').textContent += m + '\n'; $('log').scrollTop = 1e9; };
+const api = async (url, opts) => {
+  const r = await fetch(url, opts);
+  if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+  return r.json();
+};
+
+fetch('/api/health').then(r=>r.json()).then(d=>$('status').textContent=d.status+' · v'+d.version)
+  .catch(()=>$('status').textContent='offline');
+
+fetch('/api/effects').then(r=>r.json()).then(d=>{
+  const box = $('effects');
+  d.effects.forEach(e=>{
+    const b = document.createElement('button');
+    b.className='effect'; b.dataset.id=e.id;
+    b.innerHTML='<img loading="lazy" src="/gifs/'+(gifs[e.id]||'')+'" alt=""><span>'+e.label+'</span>';
+    b.onclick=()=>selectEffect(e,b); box.appendChild(b);
+  });
+});
+
+function selectEffect(e,b){
+  document.querySelectorAll('.effect').forEach(x=>x.classList.remove('sel'));
+  b.classList.add('sel'); state.effect=e.id;
+  const p=$('params'); p.innerHTML='';
+  (e.params||[]).forEach(pr=>{
+    const l=document.createElement('label'); l.textContent=pr.name;
+    let i;
+    if(pr.type==='choice'){
+      i=document.createElement('select');
+      (pr.choices||[]).forEach(c=>{const o=document.createElement('option');o.value=c;o.textContent=c;i.appendChild(o);});
+      i.value=pr.default;
+    }else if(typeof pr.default==='number'){
+      i=document.createElement('input'); i.type='range';
+      i.min=pr.min??0; i.max=pr.max??2; i.step=pr.step??0.05; i.value=pr.default;
+    }else return;
+    i.dataset.key=pr.name; p.appendChild(l); p.appendChild(i);
+  });
+  $('refresh').disabled = !state.clip;
+  log('Selected effect: '+e.label);
+}
+
+$('file').onchange=e=>{ $('upload').disabled=!e.target.files.length; };
+$('upload').onclick=async()=>{
+  const f=$('file').files[0]; if(!f) return;
+  try{
+    log('Creating project…');
+    const p=await api('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:'Web demo',width:480,height:270,fps:12})});
+    state.project=p.id;
+    log('Uploading '+f.name+'…');
+    const fd=new FormData(); fd.append('file',f);
+    const m=await api('/api/projects/'+p.id+'/media',{method:'POST',body:fd});
+    state.clip=m.clip.id; state.path=m.media.path; state.duration=m.media.duration||5;
+    $('time').max=Math.max(0.5,state.duration);
+    $('refresh').disabled=false; $('export').disabled=false;
+    log('Ready. Clip '+state.clip+' ('+m.media.kind+', '+state.duration.toFixed(1)+'s)');
+    refresh();
+  }catch(err){ log('ERROR '+err.message); }
+};
+
+$('time').oninput=e=>$('tval').textContent=(+e.target.value).toFixed(1);
+async function refresh(){
+  if(!state.project||!state.clip) return;
+  const t=+$('time').value;
+  if(state.effect){
+    const params={enabled:true};
+    document.querySelectorAll('#params input, #params select').forEach(i=>{
+      params[i.dataset.key]=i.type==='range'?+i.value:i.value;
     });
-  </script>
+    await api('/api/projects/'+state.project+'/clips/'+state.clip+'/effects/'+state.effect,
+      {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
+  }
+  $('preview').src='/api/projects/'+state.project+'/preview.png?time='+t+'&width=640&height=360&_='+Date.now();
+}
+$('refresh').onclick=refresh;
+
+$('export').onclick=async()=>{
+  if(!state.project) return;
+  $('export').disabled=true; $('progress').style.width='5%'; $('result').innerHTML='';
+  try{
+    const j=await api('/api/projects/'+state.project+'/export',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({output_name:'demo.mp4',fps:12})});
+    state.job=j.id; log('Export job '+j.id);
+    poll();
+  }catch(err){ log('ERROR '+err.message); $('export').disabled=false; }
+};
+async function poll(){
+  try{
+    const j=await api('/api/jobs/'+state.job);
+    $('progress').style.width=Math.round((j.progress||0)*100)+'%';
+    if(j.status==='done'){
+      $('result').innerHTML='<a class="btn" href="/api/jobs/'+state.job+'/download">⬇ Download MP4</a>';
+      log('Export complete'); $('export').disabled=false; return;
+    }
+    if(j.status==='failed'||j.status==='cancelled'){
+      log('Export '+j.status); $('export').disabled=false; return;
+    }
+  }catch(err){ log('poll: '+err.message); }
+  setTimeout(poll,1000);
+}
+</script>
 </body>
 </html>
