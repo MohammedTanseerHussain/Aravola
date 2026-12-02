@@ -136,6 +136,32 @@ To stop the tunnel later:
 sudo docker compose -f docker-compose.yml -f docker-compose.tunnel.yml down
 ```
 
+### Sharing via a colleague's router (Tailscale)
+
+This keeps the app on **your NAS** but uses a **colleague's router's public IP**.
+The colleague's router can only forward to a device on **his** network, so the
+setup is:
+
+```
+internet → colleague router :443 → device on his LAN (reverse proxy) → NAS over Tailscale :8000
+```
+
+1. On your NAS, set `TS_AUTHKEY=<key>` in `.env` and start Tailscale:
+   ```bash
+   cd /volume1/docker/videomerger
+   sudo docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d tailscale
+   sudo docker logs aravola-tailscale
+   ```
+   Find the NAS's Tailscale IP (`100.x.y.z`) in the Tailscale admin console.
+2. On a device at your colleague's home (PC/Raspberry Pi), install Tailscale
+   with the **same account/tailnet** so it can reach the NAS's `100.x.y.z`.
+3. On that device, run a reverse proxy to `http://100.x.y.z:8000` (Caddy or nginx),
+   listening on LAN port 443 or 8080.
+4. In the colleague's router admin → Port Forwarding / Virtual Servers:
+   - WAN/external port **443** → internal IP = that device's LAN IP → internal port 443/8080, TCP.
+5. Share `https://<colleague-public-ip>/` (add a hostname/cert if HTTPS is needed).
+   The app is still hosted on your NAS; the colleague's router is only the front door.
+
 Demo links:
 
 - <https://yourname.synology.me/> — demo/frontend
