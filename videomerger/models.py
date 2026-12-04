@@ -149,7 +149,7 @@ class Clip:
             muted=bool(data.get("muted", False)),
             transform=transform,
             transition=str(data.get("transition") or data.get("trans") or "Crossfade"),
-            transition_duration=float(data.get("transition_duration", 0.75) or 0.75),
+            transition_duration=float(data["transition_duration"] if data.get("transition_duration") is not None else 0.75),
             text=str(data.get("text") or ""),
             text_start=float(data.get("text_start", 0.0) or 0.0),
             text_end=float(data.get("text_end", 3.0) or 3.0),

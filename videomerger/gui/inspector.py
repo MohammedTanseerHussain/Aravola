@@ -180,9 +180,15 @@ class InspectorMixin:
                     "Static Aurora Tile (Bracket)", "Aurora Wave", "Purple Designer Box"
                 ]).pack(side=tk.LEFT))
 
-            row("Transition:", lambda r: make_combo(r, self.ins_trans, [
-                "Crossfade", "Dip to Black", "Hard Cut", "Slide Left", "Slide Up", "Zoom In Fade", "Bright Flash", "Pull and Snap"
-            ]).pack(side=tk.LEFT))
+            from ..transition_engine import GROUPS
+            transition_names = [name for group in GROUPS.values() for name in group]
+            row("Transition:", lambda r: make_combo(r, self.ins_trans, transition_names).pack(side=tk.LEFT))
+            self.ins_trans_duration = tk.DoubleVar(
+                value=float(item.get('transition_duration', 0.75) or 0.75))
+            row("Trans. duration (s):", lambda r: tk.Scale(
+                r, variable=self.ins_trans_duration, from_=0.0, to=3.0,
+                resolution=0.05, orient=tk.HORIZONTAL, bg=C["panel"],
+                fg="white", bd=0, highlightthickness=0).pack(fill=tk.X, expand=True))
 
             # Per-clip filter
             self.ins_filter_enabled = tk.BooleanVar(value=item.get('filter_enabled', False))
@@ -293,6 +299,8 @@ class InspectorMixin:
         elif self.selected_idx is not None:
             i = self.media_queue[self.selected_idx]
             i['trans'] = self.ins_trans.get()
+            if hasattr(self, 'ins_trans_duration'):
+                i['transition_duration'] = self.ins_trans_duration.get()
 
             # Save per-clip filter
             if hasattr(self, 'ins_filter_enabled'):

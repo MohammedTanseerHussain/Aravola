@@ -31,6 +31,14 @@ python -m pip install -r requirements-api.txt    # FastAPI backend
 python -m pip install -r requirements-vision.txt # YOLO + SAM 2.1 + ReID (pulls in Torch)
 ```
 
+### Transitions
+
+24 transitions are available in the inspector's **Transition** dropdown, grouped
+as Basic, Professional and Projects. Set **Trans. duration (s)** per clip on the
+desktop; via the API use `transition` and `transition_duration` on the incoming
+clip. The shared renderer in `videomerger/transition_engine.py` is used by
+desktop preview, API preview and export so they match.
+
 The vision extras build SAM 2.1 and torchreid from source; install them with
 `--no-build-isolation` if pip's isolated build environment lacks numpy/Cython.
 Then download the model weights (SAM 2.1 small, YOLOv8m-seg, OSNet) with:

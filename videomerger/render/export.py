@@ -22,6 +22,7 @@ from ..media import probe
 from ..models import Clip, Project
 from ..titles import render_title_card
 from .frame import apply_clip_look
+from ..transition_engine import moviepy_transition
 
 ProgressCallback = Callable[[float], None]
 
@@ -264,12 +265,11 @@ def export_project(
             movie_clip, clip_resources = _build_visual_clip(project, clip, fps=fps)
             resources.extend(clip_resources)
             visual_clips.append(movie_clip)
-            if index > 0 and clip.transition.lower() != "hard cut":
-                fade = min(float(clip.transition_duration or 0.0),
-                           max(0.0, movie_clip.duration * 0.5))
-                if fade > 0:
-                    movie_clip = movie_clip.crossfadein(fade)
-            layers.append(movie_clip.set_start(float(clip.timeline_start)))
+            movie_clip = movie_clip.set_start(float(clip.timeline_start))
+            if index > 0:
+                movie_clip = moviepy_transition(previous_raw, movie_clip, clip.transition, clip.transition_duration)
+            previous_raw = visual_clips[-1].set_start(float(clip.timeline_start))
+            layers.append(movie_clip)
 
         final = CompositeVideoClip(layers, size=(project.width, project.height))
         final = final.set_duration(total)

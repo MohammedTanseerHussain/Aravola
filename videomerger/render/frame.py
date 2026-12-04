@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from ..transition_engine import blend, transition_duration, sample_time
 from PIL import Image, ImageDraw
 
 from ..effects import apply_effect
@@ -310,24 +311,16 @@ class FrameRenderer:
         image = render_clip_frame(current, local_time, width, height,
                                   smart_fill=self.smart_fill, readers=self.readers)
 
-        # Transition into the current clip.  With back-to-back clips this is a
-        # fade-from-black, matching the exporter's ``crossfadein`` behaviour.
-        is_first = bool(self.project.clips) and self.project.clips[0].id == current.id
-        if not is_first and current.transition.lower() != "hard cut":
-            elapsed = max(0.0, time - current.timeline_start)
-            duration = min(float(current.transition_duration or 0.0),
-                           current.effective_duration() * 0.5)
-            if duration > 0 and elapsed < duration:
-                progress = max(0.0, min(1.0, elapsed / duration))
-                if len(active) >= 2:
-                    previous = active[-2]
-                    prev_local = max(0.0, time - previous.timeline_start)
-                    prev_image = render_clip_frame(previous, prev_local, width, height,
-                                                   smart_fill=self.smart_fill, readers=self.readers)
-                    image = Image.blend(prev_image.convert("RGB"), image.convert("RGB"), progress)
-                else:
-                    black = Image.new("RGB", (width, height), (0, 0, 0))
-                    image = Image.blend(black, image.convert("RGB"), progress)
+        index = self.project.clips.index(current)
+        if index > 0:
+            previous = self.project.clips[index-1]
+            duration = transition_duration(current.transition, current.transition_duration,
+                                           current.effective_duration(), current.timeline_start-previous.timeline_end)
+            if duration and local_time < duration:
+                prev_local = sample_time(time-previous.timeline_start, previous.effective_duration())
+                prev_image = render_clip_frame(previous, prev_local, width, height,
+                                               smart_fill=self.smart_fill, readers=self.readers)
+                image = blend(prev_image, image, current.transition, local_time/duration)
         return image
 
     def close(self) -> None:
