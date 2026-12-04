@@ -6,7 +6,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { ApiError, AuthService } from './authService.js';
-import { openDatabase } from './db.js';
+import { openDatabase, checkDatabase } from './db.js';
 import { createMailer } from './mailer.js';
 
 /* -------------------------------------------------------------------------- */
@@ -81,7 +81,8 @@ export function loadConfig(env = process.env) {
     );
   }
 
-  const databasePath = (env.DATABASE_PATH || './data/auth.db').trim();
+  const databaseUrl = (env.DATABASE_URL || '').trim();
+  if (!databaseUrl) throw new Error('DATABASE_URL is required. Add your local PostgreSQL connection string to .env.');
   const smtpPort = readInt(env, 'SMTP_PORT', 587, 1, 65535);
   const smtpSecure = readBoolean(env, 'SMTP_SECURE', smtpPort === 465);
   const smtpAuthType = (env.SMTP_AUTH_TYPE || 'password').trim().toLowerCase();
@@ -97,10 +98,7 @@ export function loadConfig(env = process.env) {
     port: readInt(env, 'PORT', 3000, 1, 65535),
     trustProxy: readInt(env, 'TRUST_PROXY', 0, 0, 10),
     corsOrigins: readCorsOrigins(env),
-    databasePath:
-      databasePath === ':memory:' || path.isAbsolute(databasePath)
-        ? databasePath
-        : path.resolve(process.cwd(), databasePath),
+    databaseUrl,
     frontend: {
       otpVerifyPage: readUrl(env, 'FRONTEND_OTP_VERIFY_URL', 'http://localhost:5173/verify-otp'),
       createPasswordPage: readUrl(
@@ -300,14 +298,14 @@ export function createApp({ config, db, mailer }) {
     }),
   );
 
-  app.post('/api/auth/verify-otp', limiters.verifyOtp, (req, res) => {
-    const data = authService.verifySignupOtp(req.body?.email, req.body?.otp);
+  app.post('/api/auth/verify-otp', limiters.verifyOtp, asyncHandler(async (req, res) => {
+    const data = await authService.verifySignupOtp(req.body?.email, req.body?.otp);
     res.status(200).json({
       ok: true,
       message: 'Email verified successfully.',
       data,
     });
-  });
+  }));
 
   app.post(
     '/api/auth/create-password',
@@ -335,17 +333,17 @@ export function createApp({ config, db, mailer }) {
     }),
   );
 
-  app.get('/api/auth/me', (req, res) => {
-    const data = authService.authenticateSession(readBearerToken(req));
+  app.get('/api/auth/me', asyncHandler(async (req, res) => {
+    const data = await authService.authenticateSession(readBearerToken(req));
     res.status(200).json({ ok: true, data });
-  });
+  }));
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', asyncHandler(async (req, res) => {
     const token = readBearerToken(req);
-    authService.authenticateSession(token);
-    authService.logout(token);
+    await authService.authenticateSession(token);
+    await authService.logout(token);
     res.status(200).json({ ok: true, message: 'Signed out successfully.' });
-  });
+  }));
 
   app.use((req, _res, next) => {
     next(new ApiError(404, 'NOT_FOUND', `No API route matches ${req.method} ${req.originalUrl}.`));
@@ -396,7 +394,7 @@ export function createApp({ config, db, mailer }) {
 /* Startup                                                                    */
 /* -------------------------------------------------------------------------- */
 
-function start() {
+async function start() {
   dotenv.config({ quiet: true });
 
   let config;
@@ -405,7 +403,9 @@ function start() {
 
   try {
     config = loadConfig();
-    db = openDatabase(config.databasePath);
+    db = openDatabase(config.databaseUrl);
+    await checkDatabase(db);
+    console.log('[database] Connected to PostgreSQL.');
     mailer = createMailer(config);
   } catch (error) {
     console.error(`[startup] ${error.message}`);
@@ -430,7 +430,7 @@ function start() {
   function shutdown(signal) {
     console.log(`[server] ${signal} received, shutting down.`);
     server.close(() => {
-      db.close();
+      db.end();
       process.exit(0);
     });
     setTimeout(() => process.exit(1), 10000).unref();

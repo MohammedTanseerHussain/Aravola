@@ -4,9 +4,15 @@ import request from 'supertest';
 import { createApp, loadConfig } from '../src/server.js';
 import { openDatabase } from '../src/db.js';
 
-function createTestContext() {
+async function createTestContext() {
+  const databaseUrl = process.env.TEST_DATABASE_URL;
+  if (!databaseUrl || new URL(databaseUrl).pathname !== '/aravola_test') {
+    throw new Error('TEST_DATABASE_URL must point to aravola_test');
+  }
+
   const config = loadConfig({
     NODE_ENV: 'test',
+    DATABASE_URL: databaseUrl,
     APP_NAME: 'Aravola Test',
     OTP_PEPPER: 'test-pepper-that-is-longer-than-thirty-two-characters',
     BCRYPT_ROUNDS: '10',
@@ -14,7 +20,27 @@ function createTestContext() {
     FRONTEND_CREATE_PASSWORD_URL: 'http://localhost:5173/create-password',
   });
 
-  const db = openDatabase(':memory:');
+  const db = openDatabase(databaseUrl);
+
+  try {
+    const check = await db.query('SELECT current_database() AS name');
+
+    if (check.rows[0].name !== 'aravola_test') {
+      throw new Error('Unsafe test database connection');
+    }
+
+    await db.query(`
+      TRUNCATE TABLE
+        public.otp_codes,
+        public.sessions,
+        public.verification_tokens,
+        public.users
+    `);
+  } catch (error) {
+    await db.end();
+    throw error;
+  }
+
   const mailer = {
     sent: [],
     shouldFail: false,
@@ -40,7 +66,7 @@ async function startSignup(app, mailer, db) {
   assert.equal(mailer.sent.length, 1);
 
   const otp = mailer.sent[0].otp;
-  const stored = db.prepare('SELECT code_hash FROM otp_codes LIMIT 1').get();
+  const stored = (await db.query('SELECT code_hash FROM public.otp_codes LIMIT 1')).rows[0];
   assert.notEqual(stored.code_hash, otp);
   assert.match(stored.code_hash, /^[a-f0-9]{64}$/);
 
@@ -48,8 +74,8 @@ async function startSignup(app, mailer, db) {
 }
 
 test('full signup flow: request OTP, verify, create password', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   const { response: otpResponse, otp } = await startSignup(app, mailer, db);
 
@@ -107,9 +133,10 @@ test('full signup flow: request OTP, verify, create password', async (t) => {
   assert.equal(created.body.data.user.email, 'user@gmail.com');
   assert.ok(created.body.data.sessionToken);
 
-  const stored = db
-    .prepare('SELECT password_hash FROM users WHERE email = ?')
-    .get('user@gmail.com');
+  const stored = (await db.query(
+    'SELECT password_hash FROM public.users WHERE email = $1',
+    ['user@gmail.com']
+  )).rows[0];
   assert.match(stored.password_hash, /^\$2[aby]\$/);
   assert.equal(stored.password_hash.includes('GoodPass1!'), false);
 
@@ -162,8 +189,8 @@ test('full signup flow: request OTP, verify, create password', async (t) => {
 });
 
 test('rejects invalid email and invalid OTP format', async (t) => {
-  const { app, db } = createTestContext();
-  t.after(() => db.close());
+  const { app, db } = await createTestContext();
+  t.after(async () => await db.end());
 
   const emailResponse = await request(app)
     .post('/api/auth/request-otp')
@@ -181,8 +208,8 @@ test('rejects invalid email and invalid OTP format', async (t) => {
 });
 
 test('enforces password policy rules and confirmation', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   const { otp } = await startSignup(app, mailer, db);
   const verified = await request(app)
@@ -221,11 +248,11 @@ test('enforces password policy rules and confirmation', async (t) => {
 });
 
 test('rejects an expired OTP', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   const { otp } = await startSignup(app, mailer, db);
-  db.prepare('UPDATE otp_codes SET expires_at = ?').run(Date.now() - 1000);
+  await db.query('UPDATE public.otp_codes SET expires_at = $1', [Date.now() - 1000]);
 
   const response = await request(app)
     .post('/api/auth/verify-otp')
@@ -236,8 +263,8 @@ test('rejects an expired OTP', async (t) => {
 });
 
 test('locks the OTP after the maximum number of wrong attempts', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   const { otp } = await startSignup(app, mailer, db);
   const wrongOtp = otp === '111111' ? '222222' : '111111';
@@ -265,8 +292,8 @@ test('locks the OTP after the maximum number of wrong attempts', async (t) => {
 });
 
 test('enforces OTP resend cooldown', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   await startSignup(app, mailer, db);
 
@@ -280,8 +307,8 @@ test('enforces OTP resend cooldown', async (t) => {
 });
 
 test('returns an error when email delivery fails and allows a retry', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   mailer.shouldFail = true;
   const failed = await request(app)
@@ -290,7 +317,7 @@ test('returns an error when email delivery fails and allows a retry', async (t) 
 
   assert.equal(failed.status, 502);
   assert.equal(failed.body.error.code, 'EMAIL_SEND_FAILED');
-  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM otp_codes').get().count, 0);
+  assert.equal((await db.query('SELECT COUNT(*)::int AS count FROM public.otp_codes')).rows[0].count, 0);
 
   mailer.shouldFail = false;
   const retried = await request(app)
@@ -301,8 +328,8 @@ test('returns an error when email delivery fails and allows a retry', async (t) 
 });
 
 test('does not expose internal errors for unknown JSON fields', async (t) => {
-  const { app, db, mailer } = createTestContext();
-  t.after(() => db.close());
+  const { app, db, mailer } = await createTestContext();
+  t.after(async () => await db.end());
 
   const { otp } = await startSignup(app, mailer, db);
   const verified = await request(app)
@@ -318,8 +345,8 @@ test('does not expose internal errors for unknown JSON fields', async (t) => {
 });
 
 test('requires a valid bearer token for protected endpoints', async (t) => {
-  const { app, db } = createTestContext();
-  t.after(() => db.close());
+  const { app, db } = await createTestContext();
+  t.after(async () => await db.end());
 
   const missing = await request(app).get('/api/auth/me');
   assert.equal(missing.status, 401);
@@ -333,8 +360,8 @@ test('requires a valid bearer token for protected endpoints', async (t) => {
 });
 
 test('only allows browser requests from configured CORS origins', async (t) => {
-  const { app, db } = createTestContext();
-  t.after(() => db.close());
+  const { app, db } = await createTestContext();
+  t.after(async () => await db.end());
 
   const allowed = await request(app)
     .get('/api/health')
@@ -348,8 +375,8 @@ test('only allows browser requests from configured CORS origins', async (t) => {
 });
 
 test('rejects malformed JSON with the standard error shape', async (t) => {
-  const { app, db } = createTestContext();
-  t.after(() => db.close());
+  const { app, db } = await createTestContext();
+  t.after(async () => await db.end());
 
   const response = await request(app)
     .post('/api/auth/request-otp')

@@ -1,0 +1,97 @@
+name: Aravola Backend CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'devops/**'
+      - 'feature/**'
+      - login
+      - video-software
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aravola-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend Tests and Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:14
+
+        env:
+          POSTGRES_USER: aravola_ci
+          POSTGRES_PASSWORD: aravola_ci_test_only
+          POSTGRES_DB: aravola_test
+
+        ports:
+          - 5432:5432
+
+        options: >-
+          --health-cmd "pg_isready -U aravola_ci -d aravola_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      TEST_DATABASE_URL: postgresql://aravola_ci:aravola_ci_test_only@localhost:5432/aravola_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Verify runtime versions
+        run: |
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Initialize PostgreSQL test database
+        run: |
+          docker exec -i "${{ job.services.postgres.id }}" \
+            psql -X \
+            -U aravola_ci \
+            -d aravola_test \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            < database/schema.sql
+
+      - name: Verify database tables
+        run: |
+          docker exec "${{ job.services.postgres.id }}" \
+            psql -U aravola_ci -d aravola_test -c "\dt"
+
+      - name: Validate JavaScript syntax
+        run: |
+          find src tests -name '*.js' -exec node --check {} \;
+
+      - name: Run authentication tests
+        run: npm test
+
+      - name: Run dependency security audit
+        run: npm audit --audit-level=high
+
+      - name: Pipeline success
+        run: echo "Aravola backend CI completed successfully."

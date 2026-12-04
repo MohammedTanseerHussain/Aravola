@@ -16,9 +16,9 @@ The React app is separate. The backend returns the frontend page URLs after each
 ```text
 src/server.js       Environment config, Express app, all routes, rate limits, startup
 src/authService.js  Validation, password rules, OTP/token cryptography, all auth logic
-src/db.js           SQLite connection and database tables
+src/db.js           PostgreSQL connection pool and transactions
 src/mailer.js       SMTP/OAuth2 connection and the OTP email content
-tests/auth.test.js  API tests using a fake mailer and in-memory database
+tests/auth.test.js  API tests using a fake mailer and isolated PostgreSQL database
 docs/API.md         API reference and React integration guide
 postman/aravola-auth.postman_collection.json  Postman CLI collection for the full flow
 .env.example        Copy this to .env and fill in real values
@@ -31,12 +31,32 @@ Generated and not committed:
 ```text
 .env           Real secrets (SMTP credentials and OTP pepper)
 node_modules/  Installed packages
-data/auth.db   Local SQLite database, created on first start
+
 ```
+
+
+## PostgreSQL setup
+
+Create a fresh local development database:
+
+    createdb aravola_local
+    psql -X -v ON_ERROR_STOP=1 --single-transaction -d aravola_local -f database/schema.sql
+
+Do not repeat the schema import on an initialized database.
+
+Configure DATABASE_URL in your local .env file.
+
+Example:
+
+    postgresql://YOUR_USER:YOUR_PASSWORD@localhost:5432/aravola_local
+
+Set DB_SSL=false for local development without TLS.
+Use verified TLS in production.
+Never commit real database credentials.
 
 ## Quick start
 
-Requirements: Node.js 20.10 or newer.
+Requirements: Node.js 22 recommended, PostgreSQL 14 or newer.
 
 ```powershell
 npm install
@@ -61,7 +81,7 @@ npm run dev
 
 Health check: `GET http://localhost:3000/api/health`
 
-The SQLite database is created automatically.
+Initialize PostgreSQL using database/schema.sql before starting the API.
 
 ## How the code fits together
 
@@ -285,7 +305,7 @@ Check the received message headers for `SPF: PASS`, `DKIM: PASS` and `DMARC: PAS
 - Use HTTPS in production.
 - Use a strong, unique `OTP_PEPPER`.
 - The rate limiter is in memory. Use a shared Redis store for multiple server instances.
-- SQLite is used for simple deployment. Move to PostgreSQL when you need multiple app instances.
+- PostgreSQL is used for persistent authentication storage.
 - Password reset and email-change flows are not included yet.
 
 ## Where to change things
@@ -296,16 +316,40 @@ Check the received message headers for `SPF: PASS`, `DKIM: PASS` and `DMARC: PAS
 | OTP email wording or design | `src/mailer.js` |
 | Password requirements | `src/authService.js` (`passwordPolicyErrors`) |
 | API routes, configuration, rate limits | `src/server.js` |
-| Database tables | `src/db.js` |
+| Database tables | `database/schema.sql` |
 | Tests | `tests/auth.test.js` |
 
+
 ## Tests
+
+Create a dedicated test database once:
+
+    createdb aravola_test
+    psql -X -v ON_ERROR_STOP=1 --single-transaction -d aravola_test -f database/schema.sql
+
+On macOS or Linux:
+
+    export TEST_DATABASE_URL="postgresql://$(whoami)@localhost:5432/aravola_test"
+
+On Windows PowerShell:
+
+    $env:TEST_DATABASE_URL="postgresql://YOUR_USER:YOUR_PASSWORD@localhost:5432/aravola_test"
+
+Run npm test after configuring the test connection.
+
+WARNING: Tests clear authentication tables.
+Never point TEST_DATABASE_URL at a production database.
+
+GitHub Actions uses an isolated PostgreSQL service.
+Automated tests do not require real SMTP credentials.
+
+
 
 ```powershell
 npm test
 ```
 
-Current suite: 11 tests covering signup, OTP limits, password rules, login/session, CORS and errors. Tests use an in-memory database and a fake mailer, so they do not send real email.
+Current suite: 11 tests covering signup, OTP limits, password rules, login/session, CORS and errors. Tests use an isolated PostgreSQL database and a fake mailer, so they do not send real email.
 
 ### Live API test with Postman CLI
 
