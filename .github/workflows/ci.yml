@@ -237,6 +237,11 @@ jobs:
       - name: Docker integration successful
         run: echo "Aravola Docker integration tests passed."
 
+      - name: Show backend logs on failure
+        if: failure()
+        run: |
+          docker compose --env-file .env.docker logs --no-color --tail=100 backend || true
+
       - name: Show container status on failure
         if: failure()
         run: |
