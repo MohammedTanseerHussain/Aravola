@@ -140,11 +140,11 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: |
-          docker compose --env-file .env.docker config --quiet
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml config --quiet
 
       - name: Build application images
         run: |
-          docker compose --env-file .env.docker build
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml build
 
       - name: Build automated testing image
         run: |
@@ -154,23 +154,23 @@ jobs:
 
       - name: Start application containers
         run: |
-          docker compose --env-file .env.docker up \
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml up \
             -d --wait --wait-timeout 120
 
       - name: Verify container status
         run: |
-          docker compose --env-file .env.docker ps
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml ps
 
       - name: Create isolated test database
         run: |
-          docker compose --env-file .env.docker exec -T database \
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml exec -T database \
             psql -U aravola -d postgres \
             -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE aravola_test OWNER aravola;"
 
       - name: Initialize isolated test database
         run: |
-          docker compose --env-file .env.docker exec -T database \
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml exec -T database \
             psql -U aravola -d aravola_test \
             -v ON_ERROR_STOP=1 \
             --single-transaction \
@@ -188,7 +188,7 @@ jobs:
             --format '{{range $name, $config := .NetworkSettings.Networks}}{{$name}}{{end}}' \
             "$BACKEND_ID")"
 
-          docker compose --env-file .env.docker exec -T backend \
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml exec -T backend \
             node -e '
               const url = new URL(process.env.DATABASE_URL);
               url.pathname = "/aravola_test";
@@ -240,18 +240,18 @@ jobs:
       - name: Show backend logs on failure
         if: failure()
         run: |
-          docker compose --env-file .env.docker logs --no-color --tail=100 backend || true
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml logs --no-color --tail=100 backend || true
 
       - name: Show container status on failure
         if: failure()
         run: |
-          docker compose --env-file .env.docker ps
+          docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml ps
 
       - name: Clean up CI containers
         if: always()
         run: |
           if [ -f .env.docker ]; then
-            docker compose --env-file .env.docker down \
+            docker compose --env-file .env.docker -f compose.yaml -f compose.ci.yaml down \
               --volumes --remove-orphans
             rm -f .env.docker
           fi
