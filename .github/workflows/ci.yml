@@ -130,6 +130,14 @@ jobs:
           printf 'ARAVOLA_DB_PASSWORD=%s\nARAVOLA_OTP_PEPPER=%s\n' \
             "$DB_PASSWORD" "$OTP_PEPPER" > .env.docker
 
+      - name: Create temporary CI environment file
+        shell: bash
+        run: |
+          umask 077
+          printf '%s\n' 'APP_NAME=Aravola' > .env
+          test -f .env
+          test -f .env.docker
+
       - name: Validate Docker Compose configuration
         run: |
           docker compose --env-file .env.docker config --quiet
