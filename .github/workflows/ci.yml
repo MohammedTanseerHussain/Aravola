@@ -1,4 +1,4 @@
-name: Aravola Backend CI
+name: Aravola CI Pipeline
 
 on:
   push:
@@ -23,6 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+
   backend-tests:
     name: Backend Tests and Security Audit
     runs-on: ubuntu-latest
@@ -30,7 +31,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:14
+        image: postgres:16-alpine
 
         env:
           POSTGRES_USER: aravola_ci
@@ -48,9 +49,11 @@ jobs:
 
     env:
       NODE_ENV: test
+      DB_SSL: "false"
       TEST_DATABASE_URL: postgresql://aravola_ci:aravola_ci_test_only@localhost:5432/aravola_test
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v5
 
@@ -85,7 +88,8 @@ jobs:
 
       - name: Validate JavaScript syntax
         run: |
-          find src tests -name '*.js' -exec node --check {} \;
+          find src tests -name '*.js' \
+            -exec node --check {} \;
 
       - name: Run authentication tests
         run: npm test
@@ -93,5 +97,148 @@ jobs:
       - name: Run dependency security audit
         run: npm audit --audit-level=high
 
-      - name: Pipeline success
-        run: echo "Aravola backend CI completed successfully."
+      - name: Backend validation successful
+        run: echo "Aravola backend validation passed."
+
+  docker-integration:
+    name: Docker Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: backend-tests
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Verify Docker installation
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Generate temporary CI credentials
+        shell: bash
+        run: |
+          DB_PASSWORD="$(openssl rand -hex 24)"
+          OTP_PEPPER="$(openssl rand -hex 32)"
+
+          echo "::add-mask::$DB_PASSWORD"
+          echo "::add-mask::$OTP_PEPPER"
+
+          umask 077
+
+          printf 'ARAVOLA_DB_PASSWORD=%s\nARAVOLA_OTP_PEPPER=%s\n' \
+            "$DB_PASSWORD" "$OTP_PEPPER" > .env.docker
+
+      - name: Validate Docker Compose configuration
+        run: |
+          docker compose --env-file .env.docker config --quiet
+
+      - name: Build application images
+        run: |
+          docker compose --env-file .env.docker build
+
+      - name: Build automated testing image
+        run: |
+          docker build \
+            -f docker/test.Dockerfile \
+            -t aravola-test:ci .
+
+      - name: Start application containers
+        run: |
+          docker compose --env-file .env.docker up \
+            -d --wait --wait-timeout 120
+
+      - name: Verify container status
+        run: |
+          docker compose --env-file .env.docker ps
+
+      - name: Create isolated test database
+        run: |
+          docker compose --env-file .env.docker exec -T database \
+            psql -U aravola -d postgres \
+            -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE aravola_test OWNER aravola;"
+
+      - name: Initialize isolated test database
+        run: |
+          docker compose --env-file .env.docker exec -T database \
+            psql -U aravola -d aravola_test \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            < database/schema.sql
+
+      - name: Run containerized authentication tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BACKEND_ID="$(docker compose \
+            --env-file .env.docker ps -q backend)"
+
+          NETWORK="$(docker inspect \
+            --format '{{range $name, $config := .NetworkSettings.Networks}}{{$name}}{{end}}' \
+            "$BACKEND_ID")"
+
+          docker compose --env-file .env.docker exec -T backend \
+            node -e '
+              const url = new URL(process.env.DATABASE_URL);
+              url.pathname = "/aravola_test";
+              process.stdout.write(url.toString());
+            ' | docker run --rm -i \
+              --network "$NETWORK" \
+              -e NODE_ENV=test \
+              -e DB_SSL=false \
+              aravola-test:ci \
+              sh -c '
+                IFS= read -r TEST_DATABASE_URL || true
+                export TEST_DATABASE_URL
+                npm test
+              '
+
+      - name: Verify frontend HTTP response
+        run: |
+          curl --fail --silent --show-error \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 3 \
+            http://127.0.0.1:8080/ \
+            -o /dev/null
+
+          echo "Frontend is responding successfully."
+
+      - name: Verify backend API health
+        run: |
+          curl --fail --silent --show-error \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 3 \
+            http://127.0.0.1:8080/api/health \
+            | python3 -c '
+          import json
+          import sys
+
+          response = json.load(sys.stdin)
+
+          assert response.get("ok") is True
+          assert response.get("data", {}).get("status") == "healthy"
+
+          print("Backend API is healthy.")
+          '
+
+      - name: Docker integration successful
+        run: echo "Aravola Docker integration tests passed."
+
+      - name: Show container status on failure
+        if: failure()
+        run: |
+          docker compose --env-file .env.docker ps
+
+      - name: Clean up CI containers
+        if: always()
+        run: |
+          if [ -f .env.docker ]; then
+            docker compose --env-file .env.docker down \
+              --volumes --remove-orphans
+            rm -f .env.docker
+          fi
