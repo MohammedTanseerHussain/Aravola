@@ -64,6 +64,163 @@ def _tracking_bbox_iou(a, b):
 class MasksMixin:
     """Person mask extraction, refinement and keyframe handling."""
 
+    # --- compatibility helpers ------------------------------------------------
+    # The complete reference tracking subsystem below replaced several older
+    # helpers that the rest of this application still calls (media import,
+    # undo/redo, mask painting, thug-life).  These wrappers adapt the old API
+    # to the new identity/SAM-based state without changing its behaviour.
+
+    def _invalidate_person_tracking(self, item=None):
+        """Clear cached tracking/SAM state after media or history changes."""
+        try:
+            if item is not None:
+                for key in list(item.keys()):
+                    if key.startswith(('_gold_outline_flow_cache', 'effect_flow_',
+                                       '_sam_', 'effect_track_miss_streak',
+                                       'effect_last_match_frame_idx')):
+                        item.pop(key, None)
+                return
+            for queue in (getattr(self, 'media_queue', []) or [],
+                          getattr(self, 'bgm_tracks', []) or []):
+                for entry in queue:
+                    if isinstance(entry, dict):
+                        self._invalidate_person_tracking(entry)
+            cache = getattr(self, '_person_mask_cache', None)
+            if cache is not None:
+                cache.clear()
+        except Exception as exc:
+            print(f"[TRACK] invalidate skipped: {exc}")
+
+    def _warp_person_mask_to_bbox(self, mask, src_bbox, dst_bbox, w, h):
+        """Resize/translate a soft mask from one bbox to another (xywh)."""
+        if mask is None or src_bbox is None or dst_bbox is None:
+            return None
+        try:
+            arr = np.asarray(mask, dtype=np.float32)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            sx, sy, sw, sh = [float(v) for v in src_bbox]
+            dx, dy, dw, dh = [float(v) for v in dst_bbox]
+            if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
+                return None
+            out = np.zeros((int(h), int(w)), dtype=np.float32)
+            x0, y0 = max(0, int(sx)), max(0, int(sy))
+            x1, y1 = min(arr.shape[1], int(sx + sw)), min(arr.shape[0], int(sy + sh))
+            if x1 <= x0 or y1 <= y0:
+                return None
+            cropped = arr[y0:y1, x0:x1]
+            nx0, ny0 = max(0, int(dx)), max(0, int(dy))
+            nx1, ny1 = min(int(w), int(dx + dw)), min(int(h), int(dy + dh))
+            if nx1 <= nx0 or ny1 <= ny0:
+                return None
+            resized = cv2.resize(cropped, (nx1 - nx0, ny1 - ny0),
+                                 interpolation=cv2.INTER_LINEAR)
+            out[ny0:ny1, nx0:nx1] = resized
+            return out
+        except Exception:
+            return None
+
+    def _mask_from_tracked_bbox(self, item, frame, bbox):
+        """Return a soft mask for *bbox*, preferring the stored template."""
+        h, w = frame.shape[:2]
+        template = item.get('effect_person_mask_template') or item.get('effect_person_mask_painting')
+        template_bbox = item.get('effect_person_mask_template_bbox') or item.get('effect_mask_paint_ref_bbox')
+        if template is not None and template_bbox is not None:
+            warped = self._warp_person_mask_to_bbox(template, template_bbox, bbox, w, h)
+            if warped is not None and float(warped.max()) > 0:
+                return warped
+        return self._make_person_bbox_mask(frame, bbox)
+
+    def _set_person_mask_template(self, item, mask, bbox, ref_wh=None):
+        if mask is None or bbox is None:
+            return
+        try:
+            arr = np.clip(np.nan_to_num(np.asarray(mask, dtype=np.float32)), 0.0, 1.0)
+            item['effect_person_mask_template'] = arr
+            item['effect_person_mask_template_bbox'] = tuple(float(v) for v in bbox)
+            item['effect_person_mask_template_ref_wh'] = tuple(ref_wh) if ref_wh else (arr.shape[1], arr.shape[0])
+        except Exception:
+            pass
+
+    def _rebase_person_mask_edits(self, item, new_bbox, reset=False):
+        if new_bbox is None:
+            return
+        if reset:
+            for key in ('effect_mask_painting', 'effect_drawn_mask', 'effect_editing_base_mask'):
+                item.pop(key, None)
+            item['effect_mask_user_edited'] = False
+            item['effect_mask_paint_ref_bbox'] = None
+            self._invalidate_person_tracking(item)
+            return
+        old_bbox = item.get('effect_mask_paint_ref_bbox')
+        for key in ('effect_mask_painting', 'effect_drawn_mask', 'effect_editing_base_mask'):
+            painting = item.get(key)
+            if painting is not None and old_bbox is not None:
+                warped = self._warp_person_mask_to_bbox(
+                    painting, old_bbox, new_bbox,
+                    np.asarray(painting).shape[1], np.asarray(painting).shape[0])
+                if warped is not None:
+                    item[key] = warped
+        item['effect_mask_paint_ref_bbox'] = tuple(float(v) for v in new_bbox)
+        self._invalidate_person_tracking(item)
+
+    def _get_person_bbox_for_item(self, frame, item, t=None):
+        """Current tracked bbox as (x, y, w, h)."""
+        h, w = frame.shape[:2]
+        try:
+            t_now = self.playhead_t.get() if t is None else float(t)
+            frame_idx = int(round(t_now * self._get_tracking_fps(item)))
+            _, bbox = self._get_tracked_center_for_frame(item, frame_idx)
+            if bbox is not None:
+                return tuple(int(round(v)) for v in bbox)
+        except Exception:
+            pass
+        template_bbox = item.get('effect_mask_paint_ref_bbox') or item.get('effect_person_mask_template_bbox')
+        if template_bbox is not None:
+            return tuple(int(round(v)) for v in template_bbox)
+        persons = self._yolo_track(frame)
+        if persons:
+            chosen = max(persons, key=lambda p: float(p.get('area') or 0))
+            return tuple(int(v) for v in chosen['bbox'])
+        return (0, 0, w, h)
+
+    def _get_paint_mask_for_frame(self, item, frame, t=None):
+        """Painted mask warped from its edit-time bbox to the current frame."""
+        painting = item.get('effect_mask_painting')
+        if painting is None:
+            return None
+        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
+        ref_bbox = item.get('effect_mask_paint_ref_bbox')
+        if ref_bbox is None or cur_bbox is None:
+            return np.asarray(painting, dtype=np.float32)
+        warped = self._warp_person_mask_to_bbox(
+            painting, ref_bbox, cur_bbox, frame.shape[1], frame.shape[0])
+        return warped if warped is not None else np.asarray(painting, dtype=np.float32)
+
+    def _get_drawn_mask_for_frame(self, item, frame, t=None):
+        drawn = item.get('effect_drawn_mask')
+        if drawn is None:
+            return None
+        cur_bbox = self._get_person_bbox_for_item(frame, item, t=t)
+        ref_bbox = item.get('effect_mask_paint_ref_bbox')
+        if ref_bbox is None or cur_bbox is None:
+            return np.asarray(drawn, dtype=np.float32)
+        warped = self._warp_person_mask_to_bbox(
+            drawn, ref_bbox, cur_bbox, frame.shape[1], frame.shape[0])
+        return warped if warped is not None else np.asarray(drawn, dtype=np.float32)
+
+    def _get_edited_person_mask(self, frame, item, t=None):
+        """Authored mask when edited, otherwise the tracked instance mask."""
+        if item.get('effect_mask_user_edited', False):
+            painted = self._get_paint_mask_for_frame(item, frame, t=t)
+            if painted is not None and float(np.asarray(painted).max()) > 0:
+                return np.asarray(painted, dtype=np.float32)
+        try:
+            return self._get_selected_person_mask(frame, item, t=t)
+        except Exception:
+            return self._mask_from_tracked_bbox(
+                item, frame, self._get_person_bbox_for_item(frame, item, t=t))
+
     def _get_tracking_fps(self, item=None):
         """Return the source clip frame rate used by tracking keyframes."""
         candidates = []
