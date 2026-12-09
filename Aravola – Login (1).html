@@ -229,6 +229,8 @@ label{font:500 15px var(--body);display:block;margin-bottom:6px}
      POST /api/auth/resend-otp   { email }            -> { success: boolean }
    Set USE_MOCK = false once the endpoints are live.
    ============================================================ */
+
+const API_BASE = 'http://localhost:3000';
 const USE_MOCK = true;
 const MOCK_USERS = ['user@example.com', 'user@examle.com'];   // demo "existing users"
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
